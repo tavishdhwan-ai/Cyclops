@@ -42,7 +42,11 @@ assert(
   proxyRoute.includes('x-cyclops-csrf'),
   'Proxy route must require custom anti-CSRF header'
 );
-console.log('✓ Proxy route CSRF and allowlist checks passed');
+assert(
+  proxyRoute.includes('const authHeader = sessionCookie\n    ? `Bearer ${sessionCookie}`'),
+  'Proxy route must prioritize authoritative HttpOnly sentinel_session cookie over client Authorization header'
+);
+console.log('✓ Proxy route CSRF, cookie precedence, and allowlist checks passed');
 
 // Test 3: Verify Settings Connected Accounts UI & privacy disclosures
 console.log('Test 3: Verify ConnectedAccountsSection UI, states, and privacy disclosures');
@@ -57,6 +61,10 @@ assert(sectionCode.includes('Verify Connection'), 'UI must include Verify Connec
 assert(sectionCode.includes('Disconnect Gmail'), 'UI must include Disconnect Gmail action');
 assert(sectionCode.includes('Reconnect Gmail'), 'UI must include Reconnect Gmail action');
 assert(sectionCode.includes('myaccount.google.com/permissions'), 'UI must include manual revocation guidance');
+assert(
+  sectionCode.includes('res.status >= 500'),
+  'UI must distinguish 5xx backend/database errors from 401 biometric session errors'
+);
 console.log('✓ ConnectedAccountsSection UI & privacy disclosure checks passed');
 
 // Test 4: Verify Settings page integrates Connected Accounts tab cleanly

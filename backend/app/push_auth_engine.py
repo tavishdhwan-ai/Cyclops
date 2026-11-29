@@ -12,7 +12,6 @@ import secrets
 import threading
 from typing import Dict, Any, Optional, List, Tuple
 from fastapi import HTTPException, status
-import jwt
 import phonenumbers
 from phonenumbers import NumberParseException
 
@@ -25,7 +24,8 @@ from app.webauthn import (
     WEBAUTHN_ORIGIN,
 )
 
-SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "super-secret-jwt-token-with-at-least-32-bytes-long")
+from app.auth import issue_cyclops_session_jwt
+
 APP_PUBLIC_URL = os.getenv("APP_PUBLIC_URL", "https://cyclops-chi.vercel.app")
 
 # Push Login State Constants
@@ -624,32 +624,33 @@ def finalize_push_login_session(
             detail=f"Cannot establish session in state {tx['state']}.",
         )
 
-    # Mark COMPLETED atomically
-    database.update_push_login_transaction_state(
-        transaction_id=transaction_id,
-        new_state=STATE_COMPLETED,
-        completed_at=now,
-    )
+    # Atomic single-use consumption across concurrent requests and workers
+    consumed = database.consume_push_login_for_finalization(transaction_id)
+    if not consumed:
+        latest = database.get_push_login_transaction(transaction_id)
+        if latest and latest["expiresAt"] < time.time():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Transaction expired.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Transaction has already been finalized.",
+        )
 
-    user_id = tx["userId"]
+    user_id = consumed["userId"]
     user_profile = database.get_user_profile_by_user_id(user_id) or {}
     email = user_profile.get("email") or f"{user_id}@sentinel.ai"
-    phone = tx["phoneNumber"]
+    phone = consumed["phoneNumber"]
 
-    # Generate session JWT
+    # Generate authoritative Cyclops two-channel session JWT
     session_id = f"sess_{secrets.token_hex(16)}"
-    payload = {
-        "sub": user_id,
-        "session_id": session_id,
-        "transaction_id": transaction_id,
-        "email": email,
-        "phone_number": phone,
-        "role": "authenticated",
-        "security_tier": 2,
-        "iat": int(now),
-        "exp": int(now) + 86400 * 7,  # 7 days
-    }
-    session_token = jwt.encode(payload, SUPABASE_JWT_SECRET, algorithm="HS256")
+    session_token = issue_cyclops_session_jwt(
+        user_id=user_id,
+        session_id=session_id,
+        transaction_id=transaction_id,
+        email=email,
+        phone_number=phone,
+        security_tier=2,
+        ttl_seconds=86400 * 7,
+    )
 
     # Record active session across persistence layers (PostgreSQL or SQLite)
     session_record = {

@@ -61,9 +61,12 @@ async function forwardGmailRequest(request: NextRequest, pathParts: string[]) {
     }
   }
 
-  // Prefer HttpOnly session cookie; fall back to Bearer header if sent by client
+  // Authoritative HttpOnly sentinel_session cookie always takes precedence over client headers
+  // to prevent stale localStorage tokens from shadowing a freshly authenticated session.
   const sessionCookie = request.cookies.get('sentinel_session')?.value;
-  const authHeader = request.headers.get('authorization') || (sessionCookie ? `Bearer ${sessionCookie}` : '');
+  const authHeader = sessionCookie
+    ? `Bearer ${sessionCookie}`
+    : request.headers.get('authorization') || '';
 
   if (!authHeader) {
     return NextResponse.json(

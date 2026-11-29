@@ -235,6 +235,60 @@ def load_transaction(tx_id: str) -> Optional[Dict[str, Any]]:
             }
 
 
+def consume_authenticated_transaction_for_finalization(
+    tx_id: str,
+    user_agent: Optional[str] = None,
+    ip_address: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Atomically transitions an AUTHENTICATED two-channel transaction to
+    'session_finalized' in PostgreSQL using row-level locking on UPDATE ... RETURNING *.
+    Only one concurrent request/worker can win the claim; subsequent callers get None.
+    """
+    query = """
+    UPDATE public.auth_sessions
+    SET biometric_status = 'session_finalized',
+        last_active_at = NOW(),
+        user_agent = COALESCE(%s, public.auth_sessions.user_agent),
+        ip_address = COALESCE(%s, public.auth_sessions.ip_address)
+    WHERE transaction_id = %s
+      AND email_verified = TRUE
+      AND mobile_verified = TRUE
+      AND biometric_verified = TRUE
+      AND state = 'AUTHENTICATED'
+      AND is_revoked = FALSE
+      AND expires_at >= NOW()
+      AND COALESCE(biometric_status, '') <> 'session_finalized'
+    RETURNING *;
+    """
+    with get_pg_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, (user_agent, ip_address, tx_id))
+            row = cur.fetchone()
+        conn.commit()
+    if not row:
+        return None
+    return {
+        "id": row["transaction_id"],
+        "userId": str(row["user_id"]) if row.get("user_id") else None,
+        "email": row["email"],
+        "phoneNumber": row["phone_number"],
+        "emailVerified": bool(row["email_verified"]),
+        "mobileVerified": bool(row["mobile_verified"]),
+        "biometricVerified": bool(row["biometric_verified"]),
+        "biometricStatus": row["biometric_status"],
+        "state": row["state"],
+        "userAgent": row["user_agent"],
+        "ipAddress": row["ip_address"],
+        "expiresAt": _dt_to_ts(row["expires_at"]),
+        "lastActiveAt": _dt_to_ts(row["last_active_at"]),
+        "revokedAt": _dt_to_ts(row["revoked_at"]),
+        "isRevoked": bool(row["is_revoked"]),
+        "createdAt": _dt_to_ts(row["created_at"]),
+        "mobileVerificationUrl": row.get("mobile_verification_url"),
+    }
+
+
 def save_challenge(challenge_data: Dict[str, Any]) -> None:
     """Inserts or updates an authentication challenge in auth_challenges."""
     expires_dt = _ts_to_dt(challenge_data.get("expiresAt", time.time() + 600))
@@ -385,20 +439,8 @@ def save_push_subscription(sub_data: Dict[str, Any]) -> None:
     """Inserts or updates a browser push subscription for a user."""
     safe_uid = normalize_uuid(sub_data.get("user_id") or sub_data.get("userId"))
     if not safe_uid:
-        return
+        raise ValueError("Invalid user identifier for push subscription.")
     now_dt = _ts_to_dt(time.time())
-    query = """
-    INSERT INTO public.push_subscriptions (
-        user_id, endpoint, p256dh, auth, device_id, user_agent, created_at, updated_at
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-    ON CONFLICT(endpoint) DO UPDATE SET
-        user_id = EXCLUDED.user_id,
-        p256dh = EXCLUDED.p256dh,
-        auth = EXCLUDED.auth,
-        device_id = EXCLUDED.device_id,
-        user_agent = EXCLUDED.user_agent,
-        updated_at = EXCLUDED.updated_at;
-    """
     params = (
         safe_uid,
         sub_data["endpoint"],
@@ -411,7 +453,24 @@ def save_push_subscription(sub_data: Dict[str, Any]) -> None:
     )
     with get_pg_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(query, params)
+            cur.execute("SELECT user_id FROM public.push_subscriptions WHERE endpoint = %s LIMIT 1;", (sub_data["endpoint"],))
+            existing = cur.fetchone()
+            if existing and str(existing["user_id"]) != str(safe_uid):
+                raise ValueError("Push subscription endpoint is bound to another account.")
+            cur.execute(
+                """
+                INSERT INTO public.push_subscriptions (
+                    user_id, endpoint, p256dh, auth, device_id, user_agent, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = EXCLUDED.p256dh,
+                    auth = EXCLUDED.auth,
+                    device_id = EXCLUDED.device_id,
+                    user_agent = EXCLUDED.user_agent,
+                    updated_at = EXCLUDED.updated_at;
+                """,
+                params,
+            )
         conn.commit()
 
 
@@ -451,38 +510,42 @@ def delete_push_subscription(endpoint: str) -> None:
 
 
 def register_device(device_data: Dict[str, Any]) -> None:
-    """Registers or updates a trusted mobile device."""
+    """Registers or updates trusted mobile device metadata (never accepts raw passkey keys)."""
+    safe_uid = normalize_uuid(device_data.get("user_id") or device_data.get("userId"))
+    if not safe_uid:
+        raise ValueError("Invalid user identifier for device registration.")
     now_dt = _ts_to_dt(time.time())
-    query = """
-    INSERT INTO public.registered_devices (
-        device_id, user_id, device_name, device_type, platform,
-        credential_id, public_key, sign_count, is_active, last_used_at, created_at
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    ON CONFLICT(device_id) DO UPDATE SET
-        device_name = EXCLUDED.device_name,
-        platform = EXCLUDED.platform,
-        credential_id = EXCLUDED.credential_id,
-        public_key = EXCLUDED.public_key,
-        sign_count = EXCLUDED.sign_count,
-        is_active = EXCLUDED.is_active,
-        last_used_at = EXCLUDED.last_used_at;
-    """
     params = (
         device_data["device_id"],
-        device_data["user_id"],
+        safe_uid,
         device_data.get("device_name", "Mobile Device"),
         device_data.get("device_type", "mobile"),
         device_data.get("platform", "Unknown"),
-        device_data.get("credential_id"),
-        device_data.get("public_key"),
-        device_data.get("sign_count", 0),
         bool(device_data.get("is_active", True)),
         _ts_to_dt(device_data.get("last_used_at", time.time())),
         _ts_to_dt(device_data.get("created_at", time.time())),
     )
     with get_pg_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(query, params)
+            cur.execute("SELECT user_id FROM public.registered_devices WHERE device_id = %s LIMIT 1;", (device_data["device_id"],))
+            existing = cur.fetchone()
+            if existing and str(existing["user_id"]) != str(safe_uid):
+                raise ValueError("Device identifier is bound to another account.")
+            cur.execute(
+                """
+                INSERT INTO public.registered_devices (
+                    device_id, user_id, device_name, device_type, platform,
+                    credential_id, public_key, sign_count, is_active, last_used_at, created_at
+                ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, 0, %s, %s, %s)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    device_name = EXCLUDED.device_name,
+                    device_type = EXCLUDED.device_type,
+                    platform = EXCLUDED.platform,
+                    is_active = EXCLUDED.is_active,
+                    last_used_at = EXCLUDED.last_used_at;
+                """,
+                params,
+            )
         conn.commit()
 
 
@@ -609,19 +672,26 @@ def save_verified_passkey_device(
                     (safe_uid,),
                 )
 
+            cur.execute("SELECT user_id FROM public.registered_devices WHERE credential_id = %s LIMIT 1;", (credential_id,))
+            existing_cred = cur.fetchone()
+            if existing_cred and str(existing_cred["user_id"]) != str(safe_uid):
+                raise ValueError("Passkey credential is already registered to another account.")
+
             # Check if device_id exists
-            cur.execute("SELECT id FROM public.registered_devices WHERE device_id = %s LIMIT 1;", (final_device_id,))
+            cur.execute("SELECT id, user_id FROM public.registered_devices WHERE device_id = %s LIMIT 1;", (final_device_id,))
             existing = cur.fetchone()
             if existing:
+                if str(existing["user_id"]) != str(safe_uid):
+                    raise ValueError("Device identifier is already bound to another account.")
                 cur.execute(
                     """
                     UPDATE public.registered_devices
-                    SET user_id = %s, credential_id = %s, public_key = %s, sign_count = %s,
+                    SET credential_id = %s, public_key = %s, sign_count = %s,
                         is_active = TRUE, last_used_at = %s, device_name = %s, platform = %s,
                         device_type = %s
-                    WHERE device_id = %s;
+                    WHERE device_id = %s AND user_id = %s;
                     """,
-                    (safe_uid, credential_id, public_key, sign_count, now_dt, device_name, platform, actual_device_type, final_device_id),
+                    (credential_id, public_key, sign_count, now_dt, device_name, platform, actual_device_type, final_device_id, safe_uid),
                 )
             else:
                 cur.execute(
@@ -632,7 +702,6 @@ def save_verified_passkey_device(
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                     ON CONFLICT(credential_id) DO UPDATE SET
                         device_id = EXCLUDED.device_id,
-                        user_id = EXCLUDED.user_id,
                         public_key = EXCLUDED.public_key,
                         sign_count = EXCLUDED.sign_count,
                         is_active = TRUE,
@@ -1331,6 +1400,51 @@ def update_push_login_transaction_state(
             affected = cur.rowcount
         conn.commit()
     return affected > 0
+
+
+def consume_push_login_for_finalization(transaction_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Atomically transitions an AUTHENTICATED push login transaction to COMPLETED
+    using PostgreSQL row-level locking on UPDATE ... RETURNING *.
+    Only one concurrent request/worker can claim the transaction.
+    """
+    now_dt = _ts_to_dt(time.time())
+    query = """
+    UPDATE public.push_login_transactions
+    SET state = 'COMPLETED',
+        completed_at = %s
+    WHERE transaction_id = %s
+      AND state = 'AUTHENTICATED'
+      AND expires_at >= NOW()
+    RETURNING *;
+    """
+    with get_pg_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, (now_dt, transaction_id))
+            r = cur.fetchone()
+        conn.commit()
+    if not r:
+        return None
+    return {
+        "id": str(r["id"]),
+        "transactionId": r["transaction_id"],
+        "userId": str(r["user_id"]),
+        "phoneNumber": r["phone_number"],
+        "mobileTokenHash": r["mobile_token_hash"],
+        "state": r["state"],
+        "webauthnChallenge": r["webauthn_challenge"],
+        "credentialId": r["credential_id"],
+        "ipAddress": r["ip_address"],
+        "userAgent": r["user_agent"],
+        "browserName": r["browser_name"],
+        "osName": r["os_name"],
+        "createdAt": _dt_to_ts(r["created_at"]),
+        "expiresAt": _dt_to_ts(r["expires_at"]),
+        "approvedAt": _dt_to_ts(r["approved_at"]),
+        "rejectedAt": _dt_to_ts(r["rejected_at"]),
+        "authenticatedAt": _dt_to_ts(r["authenticated_at"]),
+        "completedAt": _dt_to_ts(r["completed_at"]),
+    }
 
 
 def revoke_auth_session(session_or_tx_id: str) -> bool:

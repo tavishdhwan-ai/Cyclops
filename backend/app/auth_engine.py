@@ -13,7 +13,6 @@ import secrets
 import threading
 from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel, Field
-import jwt
 
 import re
 import logging
@@ -32,6 +31,7 @@ from app.webauthn import (
 from app.database import (
     save_transaction,
     load_transaction,
+    consume_authenticated_transaction_for_finalization,
     save_challenge,
     load_challenge,
     record_db_audit,
@@ -91,7 +91,8 @@ def validate_and_normalize_phone(raw_phone: str) -> str:
     except NumberParseException as e:
         raise ValueError(f"Invalid international phone format: {str(e)}")
 
-SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "sentinel-auth-secret-key-32-bytes-minimum!")
+from app.auth import issue_cyclops_session_jwt, decode_cyclops_two_channel_token
+
 APP_PUBLIC_URL = os.getenv("NEXT_PUBLIC_APP_URL", "http://localhost:3000")
 
 # Legal State Names matching Frontend state engine
@@ -149,6 +150,7 @@ class WebAuthnRegistrationPayload(BaseModel):
     deviceId: Optional[str] = None
     deviceName: Optional[str] = "Mobile Device"
     platform: Optional[str] = "Mobile"
+    existingPasskeyAssertion: Optional[Dict[str, Any]] = None
 
 
 class SessionCompleteRequest(BaseModel):
@@ -198,7 +200,7 @@ def start_auth_transaction(
     normalized_email = validate_email_address(email)
     normalized_phone = validate_and_normalize_phone(phone_number)
 
-    # Use client-provided secure transaction ID if valid format, otherwise generate one
+    # Use client-provided secure transaction ID if valid format and unused, otherwise generate one
     if (
         transaction_id
         and isinstance(transaction_id, str)
@@ -206,6 +208,10 @@ def start_auth_transaction(
         and len(transaction_id) >= 20
         and re.match(r"^tx_[a-zA-Z0-9_\-]+$", transaction_id)
     ):
+        with _lock:
+            existing_tx = _TRANSACTIONS.get(transaction_id) or load_transaction(transaction_id)
+        if existing_tx:
+            raise ValueError("Authentication transaction already exists.")
         tx_id = transaction_id
     else:
         tx_id = f"tx_{secrets.token_hex(16)}"
@@ -261,6 +267,7 @@ async def confirm_email_gate(
     transaction_id: str,
     user_id: Optional[str] = None,
     override_app_url: Optional[str] = None,
+    verified_email: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Step 2: Gate 1 confirmation.
@@ -285,6 +292,11 @@ async def confirm_email_gate(
             except Exception:
                 pass
             raise ValueError("Authentication transaction has expired. Please restart sign-in.")
+
+        if verified_email is not None:
+            normalized_verified = verified_email.strip().lower()
+            if not normalized_verified or normalized_verified != str(tx.get("email") or "").strip().lower():
+                raise ValueError("Verified Supabase email does not match authentication transaction.")
 
         if tx["emailVerified"]:
             # Already completed Gate 1
@@ -439,6 +451,13 @@ def validate_mobile_challenge_access(
         if not tx or tx["expiresAt"] < time.time():
             return {"valid": False, "error": "Associated session has expired."}
 
+        if (
+            not tx.get("emailVerified")
+            or tx.get("isRevoked")
+            or tx.get("state") in (STATE_EXPIRED, STATE_REVOKED, STATE_FAILED)
+        ):
+            return {"valid": False, "error": "Associated authentication gate is incomplete or invalid."}
+
     # Preliminary Device Context Inspection
     ua = (user_agent or "").lower()
     is_mobile = bool(any(m in ua for m in ("iphone", "ipod", "android", "mobile")))
@@ -508,12 +527,13 @@ def complete_mobile_registration_gate(
     payload: WebAuthnRegistrationPayload,
     user_agent: Optional[str] = None,
     ip_address: Optional[str] = None,
+    reauthenticated_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Step 4a: First-Time Mobile WebAuthn Registration Attestation Verification.
-    Cryptographically verifies attestation using Python webauthn library,
-    stores verified public key and credential in registered_devices table,
-    atomically consumes challenge, and signals cross-device completion of Gate 2.
+    Step 4a: Mobile WebAuthn Registration Attestation Verification.
+    - First-time users (0 active passkeys) may register using Gate-1 email verification (`mobileToken`).
+    - Existing users with an active passkey CANNOT enroll an additional passkey via email verification alone;
+      they must prove either a freshly authenticated two-channel session OR a valid existing-passkey assertion.
     """
     token_h = hash_token(payload.mobileToken)
 
@@ -544,8 +564,88 @@ def complete_mobile_registration_gate(
         if not tx:
             raise ValueError("Associated authentication transaction not found.")
 
+        if tx["expiresAt"] < time.time():
+            raise ValueError("Associated authentication transaction has expired.")
+
+        if not tx.get("emailVerified"):
+            raise ValueError("Email verification gate has not been completed for this transaction.")
+
+        if tx.get("isRevoked") or tx.get("state") in (STATE_EXPIRED, STATE_REVOKED, STATE_AUTHENTICATED, STATE_FAILED):
+            raise ValueError("Authentication transaction is no longer valid for registration.")
+
         expected_challenge = challenge["webauthnChallenge"]
         user_id = challenge["userId"]
+        if not user_id or (tx.get("userId") and str(user_id) != str(tx.get("userId"))):
+            raise ValueError("Challenge ownership mismatch.")
+
+    # Passkey Enrollment Protection:
+    # Existing users with an active passkey must authorize additional passkeys via
+    # a freshly authenticated two-channel session OR an existing verified passkey assertion.
+    existing_passkeys = get_active_passkeys_for_user(user_id)
+    if existing_passkeys:
+        has_fresh_two_channel_auth = bool(
+            reauthenticated_user_id and str(reauthenticated_user_id) == str(user_id)
+        )
+        has_verified_existing_passkey = False
+
+        if not has_fresh_two_channel_auth and payload.existingPasskeyAssertion:
+            assertion = payload.existingPasskeyAssertion
+            existing_cred_id = str(assertion.get("id") or assertion.get("rawId") or "").strip()
+            existing_dev = get_device_by_credential_id(existing_cred_id) if existing_cred_id else None
+            if (
+                existing_dev
+                and existing_dev.get("publicKey")
+                and str(existing_dev.get("userId") or "") == str(user_id)
+            ):
+                try:
+                    verified_existing = verify_authentication(
+                        credential=assertion,
+                        expected_challenge=expected_challenge,
+                        credential_public_key=existing_dev["publicKey"],
+                        credential_current_sign_count=existing_dev.get("signCount", 0),
+                        expected_rp_id=WEBAUTHN_RP_ID,
+                        expected_origin=WEBAUTHN_ORIGIN,
+                        require_user_verification=True,
+                    )
+                    update_device_sign_count(existing_cred_id, verified_existing.new_sign_count)
+                    has_verified_existing_passkey = True
+                except Exception as exc:
+                    record_audit(
+                        tx_id=challenge["transactionId"],
+                        user_id=user_id,
+                        event="PASSKEY_ENROLLMENT_REAUTH_FAILED",
+                        status="FAILURE",
+                        details={"error": str(exc)},
+                        ip_address=ip_address,
+                        user_agent=user_agent,
+                    )
+                    raise PermissionError("Existing passkey reauthentication failed.")
+            else:
+                record_audit(
+                    tx_id=challenge["transactionId"],
+                    user_id=user_id,
+                    event="PASSKEY_ENROLLMENT_REAUTH_FAILED",
+                    status="FAILURE",
+                    details={"error": "existing_passkey_not_found_or_cross_account"},
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
+                raise PermissionError("Presented existing passkey does not belong to this account.")
+
+        if not (has_fresh_two_channel_auth or has_verified_existing_passkey):
+            record_audit(
+                tx_id=challenge["transactionId"],
+                user_id=user_id,
+                event="PASSKEY_ENROLLMENT_BLOCKED_EMAIL_ONLY",
+                status="DENIED",
+                details={"active_passkey_count": len(existing_passkeys)},
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            raise PermissionError(
+                "Account already has a registered passkey. Enrolling an additional passkey requires "
+                "verifying an existing passkey or a freshly authenticated two-channel session."
+            )
 
     try:
         verified_reg = verify_registration(
@@ -654,69 +754,83 @@ def complete_mobile_biometric_gate(
         if not tx:
             raise ValueError("Associated authentication transaction not found.")
 
+        if tx["expiresAt"] < time.time():
+            raise ValueError("Associated authentication transaction has expired.")
+
+        if not tx.get("emailVerified"):
+            raise ValueError("Email verification gate has not been completed for this transaction.")
+
+        if tx.get("isRevoked") or tx.get("state") in (STATE_EXPIRED, STATE_REVOKED, STATE_AUTHENTICATED, STATE_FAILED):
+            raise ValueError("Authentication transaction is no longer valid for biometric verification.")
+
         expected_challenge = challenge["webauthnChallenge"]
+        challenge_user_id = challenge.get("userId") or tx.get("userId")
 
-    user_verified = False
-    # Check if this credential has a stored verified public key
+    if not challenge_user_id:
+        raise ValueError("Associated user identity missing from challenge.")
+
+    # Retrieve registered passkey and strictly enforce ownership + cryptographic verification
     stored_device = get_device_by_credential_id(payload.credentialId)
-    if stored_device and stored_device.get("publicKey"):
-        # Cryptographic verification via Python webauthn library
-        cred_obj = payload.credential
-        if not cred_obj:
-            cred_obj = {
-                "id": payload.credentialId,
-                "rawId": payload.credentialId,
-                "type": "public-key",
-                "response": {
-                    "clientDataJSON": payload.clientDataJSON,
-                    "authenticatorData": payload.authenticatorData,
-                    "signature": payload.signature,
-                },
-            }
-
-        try:
-            verified_auth = verify_authentication(
-                credential=cred_obj,
-                expected_challenge=expected_challenge,
-                credential_public_key=stored_device["publicKey"],
-                credential_current_sign_count=stored_device.get("signCount", 0),
-                expected_rp_id=WEBAUTHN_RP_ID,
-                expected_origin=WEBAUTHN_ORIGIN,
-                require_user_verification=True,
-            )
-            user_verified = verified_auth.user_verified
-            update_device_sign_count(payload.credentialId, verified_auth.new_sign_count)
-        except Exception as e:
-            record_audit(
-                tx_id=challenge["transactionId"],
-                user_id=challenge["userId"],
-                event="WEBAUTHN_ASSERTION_FAILED",
-                status="FAILURE",
-                details={"error": str(e)},
-                ip_address=ip_address,
-                user_agent=user_agent,
-            )
-            raise ValueError(f"WebAuthn assertion verification failed: {str(e)}")
-    else:
-        # Fallback to direct assertion check for backwards compatibility
-        verification = verify_webauthn_assertion(
-            expected_challenge=expected_challenge,
-            client_data_json_b64=payload.clientDataJSON or "",
-            authenticator_data_b64=payload.authenticatorData or "",
-            signature_b64=payload.signature or "",
+    if not stored_device or not stored_device.get("publicKey"):
+        record_audit(
+            tx_id=challenge["transactionId"],
+            user_id=challenge_user_id,
+            event="WEBAUTHN_ASSERTION_FAILED",
+            status="FAILURE",
+            details={"error": "unregistered_credential"},
+            ip_address=ip_address,
+            user_agent=user_agent,
         )
-        if not verification.is_valid:
-            record_audit(
-                tx_id=challenge["transactionId"],
-                user_id=challenge["userId"],
-                event="WEBAUTHN_ASSERTION_FAILED",
-                status="FAILURE",
-                details={"error": verification.error},
-                ip_address=ip_address,
-                user_agent=user_agent,
-            )
-            raise ValueError(verification.error or "WebAuthn verification failed.")
-        user_verified = verification.user_verified
+        raise ValueError("Unregistered or inactive passkey credential.")
+
+    if str(stored_device.get("userId") or "") != str(challenge_user_id):
+        record_audit(
+            tx_id=challenge["transactionId"],
+            user_id=challenge_user_id,
+            event="WEBAUTHN_ASSERTION_FAILED",
+            status="FAILURE",
+            details={"error": "cross_account_credential_rejected"},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        raise ValueError("Presented passkey credential does not belong to this account.")
+
+    cred_obj = payload.credential
+    if not cred_obj:
+        cred_obj = {
+            "id": payload.credentialId,
+            "rawId": payload.credentialId,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": payload.clientDataJSON,
+                "authenticatorData": payload.authenticatorData,
+                "signature": payload.signature,
+            },
+        }
+
+    try:
+        verified_auth = verify_authentication(
+            credential=cred_obj,
+            expected_challenge=expected_challenge,
+            credential_public_key=stored_device["publicKey"],
+            credential_current_sign_count=stored_device.get("signCount", 0),
+            expected_rp_id=WEBAUTHN_RP_ID,
+            expected_origin=WEBAUTHN_ORIGIN,
+            require_user_verification=True,
+        )
+        user_verified = verified_auth.user_verified
+        update_device_sign_count(payload.credentialId, verified_auth.new_sign_count)
+    except Exception as e:
+        record_audit(
+            tx_id=challenge["transactionId"],
+            user_id=challenge_user_id,
+            event="WEBAUTHN_ASSERTION_FAILED",
+            status="FAILURE",
+            details={"error": str(e)},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        raise ValueError(f"WebAuthn assertion verification failed: {str(e)}")
 
     # Atomic consumption of challenge & completion of Gate 2
     now = time.time()
@@ -758,52 +872,70 @@ def finalize_computer_session(
 ) -> Dict[str, Any]:
     """
     Step 5: Computer Browser Session Establishment.
-    Re-validates both Gate 1 and Gate 2 server-side.
-    Establishes authoritative application session.
+    Atomically claims the transaction in persistent storage (PostgreSQL/SQLite)
+    so concurrent requests or independent workers cannot finalize it twice.
     """
-    with _lock:
-        tx = _TRANSACTIONS.get(transaction_id)
-        if not tx:
-            db_tx = load_transaction(transaction_id)
-            if db_tx:
-                _TRANSACTIONS[transaction_id] = db_tx
-                tx = db_tx
+    tx = load_transaction(transaction_id)
+    if not tx:
+        with _lock:
+            tx = _TRANSACTIONS.get(transaction_id)
 
-        if not tx:
+    if not tx:
+        raise ValueError("Transaction not found.")
+
+    if tx["expiresAt"] < time.time():
+        with _lock:
+            if transaction_id in _TRANSACTIONS:
+                _TRANSACTIONS[transaction_id]["state"] = STATE_EXPIRED
+        raise ValueError("Authentication transaction has expired.")
+
+    if not (tx["emailVerified"] and tx["mobileVerified"] and tx["biometricVerified"]):
+        raise ValueError("Cannot establish session: Incomplete two-channel verification gates.")
+
+    if tx.get("isRevoked") or tx.get("state") != STATE_AUTHENTICATED:
+        raise ValueError("Cannot establish session: Invalid or revoked transaction state.")
+
+    if tx.get("biometricStatus") == "session_finalized":
+        raise ValueError("Authentication transaction has already been finalized.")
+
+    # Atomic single-use DB claim serialized across workers by row-level lock
+    try:
+        consumed_tx = consume_authenticated_transaction_for_finalization(
+            transaction_id,
+            user_agent=user_agent,
+            ip_address=ip_address,
+        )
+    except Exception as db_err:
+        logger.error(f"Database error finalizing session: {db_err}", exc_info=True)
+        raise ValueError(f"Database error updating finalized session: {str(db_err)}")
+
+    if not consumed_tx:
+        latest_tx = load_transaction(transaction_id)
+        if not latest_tx:
             raise ValueError("Transaction not found.")
-
-        if tx["expiresAt"] < time.time():
-            tx["state"] = STATE_EXPIRED
-            try:
-                save_transaction(tx)
-            except Exception:
-                pass
+        if latest_tx["expiresAt"] < time.time():
             raise ValueError("Authentication transaction has expired.")
+        if latest_tx.get("biometricStatus") == "session_finalized":
+            raise ValueError("Authentication transaction has already been finalized.")
+        raise ValueError("Cannot establish session: Incomplete or invalid transaction state.")
 
-        # Rigid two-channel verification assertion
-        if not (tx["emailVerified"] and tx["mobileVerified"] and tx["biometricVerified"]):
-            raise ValueError("Cannot establish session: Incomplete two-channel verification gates.")
+    user_id = consumed_tx["userId"]
+    email = consumed_tx["email"]
+    phone = consumed_tx["phoneNumber"]
 
-        user_id = tx["userId"]
-        email = tx["email"]
-        phone = tx["phoneNumber"]
+    session_id = f"sess_{secrets.token_hex(16)}"
+    token = issue_cyclops_session_jwt(
+        user_id=user_id,
+        session_id=session_id,
+        transaction_id=transaction_id,
+        email=email,
+        phone_number=phone,
+        security_tier=2,
+        ttl_seconds=86400 * 7,
+    )
 
-        # Generate authenticated session token
-        session_id = f"sess_{secrets.token_hex(16)}"
-        payload = {
-            "sub": user_id,
-            "session_id": session_id,
-            "transaction_id": transaction_id,
-            "email": email,
-            "phone_number": phone,
-            "role": "authenticated",
-            "security_tier": 2,  # Enhanced 2FA
-            "iat": int(time.time()),
-            "exp": int(time.time()) + 86400 * 7,  # 7 days
-        }
-
-        token = jwt.encode(payload, SUPABASE_JWT_SECRET, algorithm="HS256")
-
+    with _lock:
+        _TRANSACTIONS[transaction_id] = consumed_tx
         _ACTIVE_SESSIONS[session_id] = {
             "sessionId": session_id,
             "userId": user_id,
@@ -815,12 +947,6 @@ def finalize_computer_session(
             "ipAddress": ip_address,
             "isRevoked": False,
         }
-
-    try:
-        save_transaction(tx)
-    except Exception as db_err:
-        logger.error(f"Database error updating finalized session: {db_err}", exc_info=True)
-        raise ValueError(f"Database error updating finalized session: {str(db_err)}")
 
     record_audit(
         tx_id=transaction_id,
@@ -891,15 +1017,18 @@ def get_transaction_status(transaction_id: str) -> Dict[str, Any]:
 
 def revoke_session(session_id: Optional[str] = None, token: Optional[str] = None) -> bool:
     """
-    Revokes the active authenticated session on the server.
+    Cryptographically verifies the provided session token and revokes the active
+    session on the server and in persistent storage. Rejects forged/unsigned tokens.
     """
     target_id = session_id
-    if not target_id and token:
+    target_tx_id = None
+    if token:
         try:
-            payload = jwt.decode(token, options={"verify_signature": False})
-            target_id = payload.get("session_id")
+            payload = decode_cyclops_two_channel_token(token, allow_expired=True)
+            target_id = target_id or payload.get("session_id")
+            target_tx_id = payload.get("transaction_id")
         except Exception:
-            pass
+            return False
 
     revoked_user_id = None
     with _lock:
@@ -907,9 +1036,17 @@ def revoke_session(session_id: Optional[str] = None, token: Optional[str] = None
             _ACTIVE_SESSIONS[target_id]["isRevoked"] = True
             revoked_user_id = _ACTIVE_SESSIONS[target_id].get("userId")
 
-    if revoked_user_id is not None:
+    db_revoked = False
+    if target_tx_id:
+        try:
+            from app import database
+            db_revoked = database.revoke_auth_session(target_tx_id)
+        except Exception:
+            pass
+
+    if revoked_user_id is not None or db_revoked:
         record_audit(
-            tx_id=None,
+            tx_id=target_tx_id,
             user_id=revoked_user_id,
             event="SESSION_REVOKED",
             status="SUCCESS",
@@ -917,4 +1054,57 @@ def revoke_session(session_id: Optional[str] = None, token: Optional[str] = None
         )
         return True
     return False
+
+
+def resolve_pre_session_mobile_token(mobile_token: str) -> str:
+    """
+    Validates an active, unconsumed pre-session mobile challenge token (`?t=...`)
+    and returns the authoritative userId bound to its email-verified transaction.
+    Raises ValueError on invalid, expired, consumed, or incomplete tokens.
+    """
+    if not mobile_token or not isinstance(mobile_token, str) or len(mobile_token.strip()) < 16:
+        raise ValueError("Missing or malformed mobile verification token.")
+
+    token_h = hash_token(mobile_token.strip())
+    now = time.time()
+
+    with _lock:
+        challenge = _CHALLENGES.get(token_h)
+        if not challenge:
+            db_challenge = load_challenge(token_h)
+            if db_challenge:
+                _CHALLENGES[token_h] = db_challenge
+                challenge = db_challenge
+
+        if not challenge:
+            raise ValueError("Invalid or unknown mobile challenge token.")
+
+        if challenge.get("consumedAt") is not None:
+            raise ValueError("Mobile challenge token has already been used.")
+
+        if float(challenge.get("expiresAt") or 0) < now:
+            raise ValueError("Mobile challenge token has expired.")
+
+        tx_id = challenge.get("transactionId")
+        tx = _TRANSACTIONS.get(tx_id) if tx_id else None
+        if not tx and tx_id:
+            db_tx = load_transaction(tx_id)
+            if db_tx:
+                _TRANSACTIONS[tx_id] = db_tx
+                tx = db_tx
+
+        if not tx or float(tx.get("expiresAt") or 0) < now:
+            raise ValueError("Associated authentication transaction has expired.")
+
+        if (
+            not tx.get("emailVerified")
+            or tx.get("isRevoked")
+            or tx.get("state") in (STATE_EXPIRED, STATE_REVOKED, STATE_FAILED)
+        ):
+            raise ValueError("Email verification gate is incomplete or transaction is inactive.")
+
+        bound_user_id = str(challenge.get("userId") or tx.get("userId") or "").strip()
+        if not bound_user_id:
+            raise ValueError("No verified user identity bound to challenge.")
+        return bound_user_id
 

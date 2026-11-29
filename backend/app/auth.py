@@ -1,23 +1,59 @@
 """
-Authentication & Authorization Dependency for Cyclops Backend.
-Validates Supabase JWTs and enforces user identity and data isolation server-side.
+Authentication & Authorization Dependencies for Cyclops Backend.
+
+Provides strict, fail-closed cryptographic JWT issuance and verification:
+1. Cyclops Two-Channel Session Tokens (`CYCLOPS_SESSION_SIGNING_KEY`, HS256):
+   Issued exclusively by Cyclops after Gate 1 + Gate 2 mobile WebAuthn pass.
+   Enforces `iss`, `aud`, `purpose`, `sub`, `jti`/`session_id`, `transaction_id`,
+   `security_tier >= 2`, expiration, and persistent DB `auth_sessions` checks.
+2. Official Supabase Gate-1 Token Verification (separate from Cyclops sessions):
+   Supports Supabase HS256 (`SUPABASE_JWT_SECRET`) or asymmetric ES256/RS256
+   via Supabase JWKS (`{SUPABASE_URL}/auth/v1/.well-known/jwks.json`).
+   Supabase Gate-1 tokens are NEVER accepted as full Cyclops sessions.
 """
 import os
 import re
 import time
+import secrets
+import logging
+from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
 from fastapi import Header, HTTPException, status
 from pydantic import BaseModel, Field
 import jwt
+from jwt import PyJWKClient
 
 from app import database
 
-SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
-ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
+logger = logging.getLogger("sentinel.auth")
 
-# In-memory profile and account store with user-data isolation
-# Key: user_id -> Value: dict of profile data
+CYCLOPS_SIGNING_KEY_ENV = "CYCLOPS_SESSION_SIGNING_KEY"
+CYCLOPS_JWT_ISSUER = "cyclops-auth"
+CYCLOPS_JWT_AUDIENCE = "cyclops-app"
+CYCLOPS_JWT_PURPOSE = "cyclops_two_channel_session"
+CYCLOPS_JWT_ALGORITHM = "HS256"
+MIN_HMAC_KEY_BYTES = 32
+
+SUPABASE_ALLOWED_ALGS = ("HS256", "ES256", "RS256")
+_JWK_CLIENTS: Dict[str, PyJWKClient] = {}
+
+# In-memory profile cache isolated by user_id
 _USER_PROFILES: Dict[str, Dict[str, Any]] = {}
+
+
+class AuthConfigurationError(HTTPException):
+    """Raised when required cryptographic authentication configuration is missing or invalid."""
+
+    def __init__(self, detail: str = "Authentication signing configuration is unavailable."):
+        super().__init__(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+
+
+@dataclass(frozen=True)
+class TwoChannelSessionContext:
+    user_id: str
+    email: str
+    session_id: str
+    transaction_id: str
 
 
 class UserContext(BaseModel):
@@ -47,115 +83,472 @@ class AccountDeleteRequest(BaseModel):
     userId: Optional[str] = None
 
 
-def decode_auth_token(token: str) -> Dict[str, Any]:
+# ==============================================================================
+# Key Management & Cryptographic Domain Separation
+# ==============================================================================
+
+def get_cyclops_signing_key() -> str:
     """
-    Safely decode and verify the authentication token.
-    Uses SUPABASE_JWT_SECRET if present, or decodes claims in development mode.
+    Loads and strictly validates `CYCLOPS_SESSION_SIGNING_KEY` from environment.
+    Never falls back to hardcoded secrets or unrelated keys.
+    Fails securely with HTTP 503 if missing, weak (< 32 bytes), or reused.
     """
-    if not token or not isinstance(token, str):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or empty authorization token.",
+    raw_key = os.getenv(CYCLOPS_SIGNING_KEY_ENV, "").strip()
+    if not raw_key:
+        logger.error("Session auth blocked: reason=cyclops_signing_key_missing")
+        raise AuthConfigurationError(
+            "Cyclops session signing configuration is missing on the server."
         )
 
-    # Clean bearer token prefix if included
-    raw_token = token.strip()
+    if len(raw_key.encode("utf-8")) < MIN_HMAC_KEY_BYTES:
+        logger.error("Session auth blocked: reason=cyclops_signing_key_too_short")
+        raise AuthConfigurationError(
+            "Cyclops session signing configuration is invalid."
+        )
+
+    # Enforce strict cryptographic separation from Supabase, Gmail encryption, and Google OAuth secrets
+    disallowed_env_vars = (
+        "SUPABASE_JWT_SECRET",
+        "GMAIL_TOKEN_ENCRYPTION_KEY",
+        "GMAIL_TOKEN_ENCRYPTION_PREVIOUS_KEYS",
+        "GOOGLE_GMAIL_CLIENT_SECRET",
+    )
+    for other_var in disallowed_env_vars:
+        other_val = os.getenv(other_var, "").strip()
+        if other_val and secrets.compare_digest(raw_key, other_val):
+            logger.error(
+                "Session auth blocked: reason=cyclops_signing_key_reused other_var=%s",
+                other_var,
+            )
+            raise AuthConfigurationError(
+                "Cyclops session signing key must be independent from other service credentials."
+            )
+
+    return raw_key
+
+
+def issue_cyclops_session_jwt(
+    *,
+    user_id: str,
+    session_id: str,
+    transaction_id: str,
+    email: str,
+    phone_number: str,
+    security_tier: int = 2,
+    ttl_seconds: int = 86400 * 7,
+) -> str:
+    """
+    Issues an authoritative, domain-separated Cyclops two-channel session JWT
+    signed with `CYCLOPS_SESSION_SIGNING_KEY` (HS256).
+    """
+    signing_key = get_cyclops_signing_key()
+    now = int(time.time())
+    payload = {
+        "iss": CYCLOPS_JWT_ISSUER,
+        "aud": CYCLOPS_JWT_AUDIENCE,
+        "purpose": CYCLOPS_JWT_PURPOSE,
+        "sub": str(user_id),
+        "jti": str(session_id),
+        "session_id": str(session_id),
+        "transaction_id": str(transaction_id),
+        "email": email,
+        "phone_number": phone_number,
+        "role": "authenticated",
+        "security_tier": int(security_tier),
+        "iat": now,
+        "exp": now + int(ttl_seconds),
+    }
+    return jwt.encode(payload, signing_key, algorithm=CYCLOPS_JWT_ALGORITHM)
+
+
+def _extract_bearer_token(authorization: Optional[str]) -> str:
+    if not authorization or not isinstance(authorization, str):
+        logger.warning("Session check failed: reason=missing_authorization_header")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Full two-channel Cyclops authentication is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    raw_token = authorization.strip()
     if raw_token.lower().startswith("bearer "):
         raw_token = raw_token[7:].strip()
 
     if not raw_token:
+        logger.warning("Session check failed: reason=empty_bearer_token")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authorization bearer token missing.",
+            detail="Missing Cyclops session bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
+    return raw_token
 
-    # 1. Full cryptographic verification if SUPABASE_JWT_SECRET is configured
-    if SUPABASE_JWT_SECRET:
-        try:
-            payload = jwt.decode(
-                raw_token,
-                SUPABASE_JWT_SECRET,
-                algorithms=["HS256"],
-                audience="authenticated",
-            )
-            return payload
-        except jwt.ExpiredSignatureError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication token has expired. Please sign in again.",
-            )
-        except jwt.InvalidTokenError as e:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid authentication token: {str(e)}",
-            )
 
-    # 2. Development / Demo mode handling
-    # Supports unverified inspection of standard Supabase JWTs or synthetic demo tokens
-    if raw_token.startswith("demo-token-"):
-        user_id = raw_token.replace("demo-token-", "")
-        return {
-            "sub": user_id,
-            "email": f"{user_id}@example.com",
-            "role": "authenticated",
-        }
+def decode_cyclops_two_channel_token(
+    raw_token: str,
+    *,
+    allow_expired: bool = False,
+) -> Dict[str, Any]:
+    """
+    Cryptographically verifies a Cyclops two-channel session JWT (`sentinel_session`).
+    Enforces:
+    - Algorithm strictly HS256 (rejects `none` and asymmetric key confusion)
+    - Dedicated `CYCLOPS_SESSION_SIGNING_KEY` signature verification
+    - Issuer (`cyclops-auth`), Audience (`cyclops-app`), Purpose (`cyclops_two_channel_session`)
+    - Required identity & expiry claims
+    """
+    signing_key = get_cyclops_signing_key()
 
     try:
-        # Inspect claims without verification when secret is omitted in local dev
-        payload = jwt.decode(raw_token, options={"verify_signature": False})
-        # Check standard expiration if exp claim is present
-        if "exp" in payload and payload["exp"] < time.time():
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication token has expired.",
-            )
-        return payload
-    except HTTPException:
-        raise
-    except Exception:
+        header = jwt.get_unverified_header(raw_token)
+    except jwt.InvalidTokenError:
+        logger.warning("Two-channel session check failed: reason=malformed_jwt_header")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Malformed authentication token.",
+            detail="Invalid Cyclops session token.",
         )
+
+    alg = str(header.get("alg") or "").upper()
+    if alg != CYCLOPS_JWT_ALGORITHM:
+        logger.warning("Two-channel session check failed: reason=disallowed_jwt_alg alg=%s", alg or "missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session token.",
+        )
+
+    required_claims = [
+        "sub",
+        "exp",
+        "iat",
+        "iss",
+        "aud",
+        "jti",
+        "session_id",
+        "transaction_id",
+        "purpose",
+        "security_tier",
+    ]
+    try:
+        claims = jwt.decode(
+            raw_token,
+            signing_key,
+            algorithms=[CYCLOPS_JWT_ALGORITHM],
+            issuer=CYCLOPS_JWT_ISSUER,
+            audience=CYCLOPS_JWT_AUDIENCE,
+            options={
+                "verify_signature": True,
+                "verify_exp": not allow_expired,
+                "verify_iss": True,
+                "verify_aud": True,
+                "require": required_claims,
+            },
+        )
+    except jwt.ExpiredSignatureError:
+        logger.warning("Two-channel session check failed: reason=jwt_expired")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Cyclops session has expired. Please sign in again.",
+        )
+    except jwt.InvalidIssuerError:
+        logger.warning("Two-channel session check failed: reason=invalid_issuer")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session issuer.",
+        )
+    except jwt.InvalidAudienceError:
+        logger.warning("Two-channel session check failed: reason=invalid_audience")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session audience.",
+        )
+    except jwt.MissingRequiredClaimError as exc:
+        logger.warning("Two-channel session check failed: reason=missing_required_claim claim=%s", exc.claim)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Full two-channel biometric Cyclops verification is required.",
+        )
+    except jwt.InvalidTokenError as exc:
+        logger.warning(
+            "Two-channel session check failed: reason=jwt_invalid err_type=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session token.",
+        )
+
+    if claims.get("purpose") != CYCLOPS_JWT_PURPOSE:
+        logger.warning("Two-channel session check failed: reason=invalid_token_purpose")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session token purpose.",
+        )
+
+    if str(claims.get("jti") or "") != str(claims.get("session_id") or ""):
+        logger.warning("Two-channel session check failed: reason=jti_session_mismatch")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Cyclops session identity.",
+        )
+
+    return claims
+
+
+# ==============================================================================
+# Official Supabase Gate-1 Token Verification (Isolated from Cyclops Sessions)
+# ==============================================================================
+
+def _get_supabase_base_url() -> str:
+    url = os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL") or ""
+    return url.strip().rstrip("/")
+
+
+def _get_jwk_client(jwks_url: str) -> PyJWKClient:
+    client = _JWK_CLIENTS.get(jwks_url)
+    if client is None:
+        client = PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=300)
+        _JWK_CLIENTS[jwks_url] = client
+    return client
+
+
+def verify_supabase_gate1_token(token: str) -> Dict[str, Any]:
+    """
+    Verifies a Supabase-issued JWT using the project's official cryptographic verification:
+    - HS256 using `SUPABASE_JWT_SECRET`
+    - ES256 / RS256 using `{SUPABASE_URL}/auth/v1/.well-known/jwks.json`
+
+    Supabase Gate-1 tokens verify email/OAuth identity with Supabase ONLY and must NEVER
+    be accepted as full two-channel Cyclops sessions.
+    """
+    raw_token = _extract_bearer_token(token)
+
+    try:
+        header = jwt.get_unverified_header(raw_token)
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed Supabase authentication token.",
+        )
+
+    alg = str(header.get("alg") or "").upper()
+    if alg not in SUPABASE_ALLOWED_ALGS:
+        logger.warning("Supabase token check failed: reason=disallowed_alg alg=%s", alg or "missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unsupported Supabase token signing algorithm.",
+        )
+
+    supabase_url = _get_supabase_base_url()
+    expected_issuer = f"{supabase_url}/auth/v1" if supabase_url else None
+
+    if alg == "HS256":
+        supa_secret = os.getenv("SUPABASE_JWT_SECRET", "").strip()
+        if not supa_secret or len(supa_secret.encode("utf-8")) < MIN_HMAC_KEY_BYTES:
+            logger.error("Supabase HS256 verification blocked: reason=supabase_jwt_secret_missing_or_invalid")
+            raise AuthConfigurationError("Supabase token verification is not configured on the server.")
+        signing_key: Any = supa_secret
+    else:
+        if not supabase_url or not supabase_url.startswith("https://"):
+            logger.error("Supabase JWKS verification blocked: reason=supabase_url_missing")
+            raise AuthConfigurationError("Supabase JWKS verification URL is not configured on the server.")
+        jwks_url = f"{supabase_url}/auth/v1/.well-known/jwks.json"
+        try:
+            jwk_client = _get_jwk_client(jwks_url)
+            signing_key = jwk_client.get_signing_key_from_jwt(raw_token).key
+        except Exception as exc:
+            logger.warning("Supabase JWKS key resolution failed: err_type=%s", type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unable to verify Supabase token signing key.",
+            )
+
+    decode_kwargs: Dict[str, Any] = {
+        "algorithms": [alg],
+        "audience": "authenticated",
+        "options": {
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_aud": True,
+            "verify_iss": bool(expected_issuer),
+            "require": ["sub", "exp", "aud"],
+        },
+    }
+    if expected_issuer:
+        decode_kwargs["issuer"] = expected_issuer
+
+    try:
+        claims = jwt.decode(raw_token, signing_key, **decode_kwargs)
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Supabase authentication token has expired.",
+        )
+    except jwt.InvalidTokenError as exc:
+        logger.warning("Supabase token verification failed: err_type=%s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Supabase authentication token.",
+        )
+
+    if claims.get("purpose") == CYCLOPS_JWT_PURPOSE:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token purpose mismatch.",
+        )
+
+    return claims
+
+
+# ==============================================================================
+# Authoritative Two-Channel Session Dependency
+# ==============================================================================
+
+def _normalize_id_for_session(uid: Optional[str]) -> Optional[str]:
+    if not uid:
+        return None
+    if database.use_postgres():
+        from app import postgres_database
+        return postgres_database.normalize_uuid(uid)
+    return str(uid).strip()
+
+
+async def get_verified_two_channel_session(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+) -> TwoChannelSessionContext:
+    """
+    Authoritative FastAPI dependency enforcing a fully authenticated
+    two-channel Cyclops session (`sentinel_session`).
+
+    Validates:
+    - Cryptographic HS256 signature using `CYCLOPS_SESSION_SIGNING_KEY`
+    - Issuer, audience, purpose, expiration, user identity, and session identity
+    - Non-revocation in memory and PostgreSQL/SQLite `auth_sessions`
+    - Completion of Gate 1 (email) and Gate 2 (mobile + biometric WebAuthn)
+    """
+    raw_token = _extract_bearer_token(authorization)
+    claims = decode_cyclops_two_channel_token(raw_token)
+
+    user_id = str(claims.get("sub") or "").strip()
+    session_id = str(claims.get("session_id") or "").strip()
+    transaction_id = str(claims.get("transaction_id") or "").strip()
+    try:
+        security_tier = int(claims.get("security_tier") or 0)
+    except (TypeError, ValueError):
+        security_tier = 0
+
+    if not user_id or not session_id or not transaction_id or security_tier < 2:
+        logger.warning(
+            "Two-channel session check failed: reason=incomplete_two_channel_claims has_sub=%s has_sess=%s has_tx=%s tier=%s",
+            bool(user_id),
+            bool(session_id),
+            bool(transaction_id),
+            security_tier,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Full two-channel biometric Cyclops verification is required.",
+        )
+
+    # Check in-memory revocation table maintained by auth_engine.revoke_session
+    from app import auth_engine
+    with auth_engine._lock:
+        mem_sess = auth_engine._ACTIVE_SESSIONS.get(session_id)
+        if mem_sess and mem_sess.get("isRevoked"):
+            logger.warning("Two-channel session check failed: reason=in_memory_session_revoked")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Cyclops session has been revoked.",
+            )
+
+    # Verify authoritative DB auth_sessions record
+    try:
+        tx = database.load_transaction(transaction_id)
+    except Exception as db_exc:
+        logger.error(
+            "Two-channel session check blocked by database error: err_type=%s",
+            type(db_exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Session verification service is temporarily unavailable. Please try again shortly.",
+        )
+
+    if not tx:
+        logger.warning(
+            "Two-channel session check failed: reason=transaction_not_found tx_prefix=%s",
+            transaction_id[:8],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Associated Cyclops session record was not found.",
+        )
+
+    if tx.get("isRevoked") or tx.get("state") == auth_engine.STATE_REVOKED:
+        logger.warning(
+            "Two-channel session check failed: reason=transaction_revoked tx_prefix=%s",
+            transaction_id[:8],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This Cyclops session has been revoked.",
+        )
+
+    if not (tx.get("emailVerified") and tx.get("mobileVerified") and tx.get("biometricVerified")):
+        logger.warning(
+            "Two-channel session check failed: reason=biometric_gates_incomplete email_v=%s mob_v=%s bio_v=%s",
+            bool(tx.get("emailVerified")),
+            bool(tx.get("mobileVerified")),
+            bool(tx.get("biometricVerified")),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Two-channel verification is incomplete for this session.",
+        )
+
+    if tx.get("state") != auth_engine.STATE_AUTHENTICATED:
+        logger.warning(
+            "Two-channel session check failed: reason=invalid_transaction_state state=%s",
+            tx.get("state"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Cyclops session is not in an authenticated state.",
+        )
+
+    tx_uid = _normalize_id_for_session(tx.get("userId"))
+    claim_uid = _normalize_id_for_session(user_id)
+    if not tx_uid or tx_uid != claim_uid:
+        logger.warning("Two-channel session check failed: reason=user_ownership_mismatch")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Session ownership mismatch.",
+        )
+
+    return TwoChannelSessionContext(
+        user_id=user_id,
+        email=str(claims.get("email") or tx.get("email") or ""),
+        session_id=session_id,
+        transaction_id=transaction_id,
+    )
 
 
 async def get_current_user(
     authorization: Optional[str] = Header(None, alias="Authorization"),
 ) -> UserContext:
     """
-    FastAPI dependency to verify user identity on protected routes.
-    Never trusts a client-supplied user ID without verifying the Authorization header.
+    FastAPI dependency enforcing verified two-channel Cyclops session authentication
+    on profile, security settings, and device management endpoints.
     """
-    if not authorization:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Missing Authorization header.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    claims = decode_auth_token(authorization)
-    user_id = claims.get("sub") or claims.get("user_id")
-
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token does not contain a valid user identity claim.",
-        )
-
-    email = claims.get("email", "")
-    metadata = claims.get("user_metadata", {})
-    display_name = metadata.get("display_name") or metadata.get("full_name")
-
+    session_ctx = await get_verified_two_channel_session(authorization)
     return UserContext(
-        user_id=str(user_id),
-        email=email,
-        display_name=display_name,
-        role=claims.get("role", "authenticated"),
+        user_id=session_ctx.user_id,
+        email=session_ctx.email,
+        role="authenticated",
     )
 
 
 def get_user_profile(user_id: str) -> Dict[str, Any]:
-    """Retrieve profile data isolated to the given user, backed by SQLite with in-memory caching."""
+    """Retrieve profile data isolated to the given user, backed by persistent DB with cache."""
     db_profile = database.get_user_profile_by_user_id(user_id)
     if db_profile:
         _USER_PROFILES[user_id] = db_profile
@@ -184,7 +577,6 @@ def get_user_profile(user_id: str) -> Dict[str, Any]:
 
 def save_user_profile(user_id: str, profile_data: Dict[str, Any]) -> Dict[str, Any]:
     """Update profile data with strict user isolation, validating username uniqueness if changed."""
-    # Check username if being updated
     new_username = profile_data.get("username")
     if new_username:
         clean_user = new_username.strip().lower()

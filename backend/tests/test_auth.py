@@ -1,28 +1,53 @@
 """
 Unit tests for Cyclops Authentication, Authorization, and User Data Isolation.
 """
+import base64
+import json
+import os
+import secrets
 import time
+import uuid
+from unittest.mock import MagicMock, patch
 import pytest
 import jwt
 from fastapi.testclient import TestClient
+from app import auth, database
 from app.main import app
 
 client = TestClient(app)
 
 
 def make_jwt(user_id: str, email: str, expired: bool = False) -> str:
-    """Generate a test JWT token."""
-    payload = {
-        "sub": user_id,
-        "email": email,
-        "role": "authenticated",
-        "exp": time.time() - 3600 if expired else time.time() + 3600,
-        "user_metadata": {
-            "display_name": f"User {user_id}",
-        },
-    }
-    # Dev test key (at least 32 bytes for HMAC-SHA256)
-    return jwt.encode(payload, "cyclops-test-secret-32-bytes-long-key!", algorithm="HS256")
+    """Create a real two-channel session record in DB and issue a signed Cyclops JWT."""
+    tx_id = f"tx_test_{uuid.uuid4().hex[:16]}"
+    now = time.time()
+    database.save_transaction(
+        {
+            "id": tx_id,
+            "transactionId": tx_id,
+            "userId": user_id,
+            "email": email,
+            "phoneNumber": "+14155550100",
+            "emailVerified": True,
+            "mobileVerified": True,
+            "biometricVerified": True,
+            "biometricStatus": "verified",
+            "state": "AUTHENTICATED",
+            "expiresAt": now + (-3600 if expired else 3600),
+            "lastActiveAt": now,
+            "isRevoked": False,
+            "createdAt": now,
+        }
+    )
+    return auth.issue_cyclops_session_jwt(
+        user_id=user_id,
+        session_id=tx_id,
+        transaction_id=tx_id,
+        email=email,
+        phone_number="+14155550100",
+        security_tier=2,
+        ttl_seconds=-3600 if expired else 3600,
+    )
 
 
 def test_profile_requires_auth_header():
@@ -137,7 +162,7 @@ def test_account_deletion_clears_records():
         json={"userId": "charlie-id", "displayName": "Charlie"},
     )
 
-    # Delete account
+    # Delete account (revokes all sessions for charlie-id)
     del_resp = client.delete(
         "/api/user/account",
         headers={"Authorization": f"Bearer {token_charlie}"},
@@ -145,10 +170,258 @@ def test_account_deletion_clears_records():
     assert del_resp.status_code == 200
     assert del_resp.json()["deleted"] is True
 
-    # Check profile is reset
-    get_resp = client.get(
+    # Old token is immediately rejected because its DB session was purged
+    old_session_resp = client.get(
         "/api/user/profile",
         headers={"Authorization": f"Bearer {token_charlie}"},
     )
+    assert old_session_resp.status_code == 401
+
+    # Fresh session sees cleared profile
+    fresh_charlie = make_jwt("charlie-id", "charlie@example.com")
+    get_resp = client.get(
+        "/api/user/profile",
+        headers={"Authorization": f"Bearer {fresh_charlie}"},
+    )
     assert get_resp.status_code == 200
     assert get_resp.json()["displayName"] == ""
+
+
+# ==============================================================================
+# Security Hardening Regression Tests
+# ==============================================================================
+
+
+def _make_unsigned_alg_none_jwt(claims: dict) -> str:
+    """Construct an unsigned JWT using alg=none."""
+    def _b64url(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    return f"{_b64url({'alg': 'none', 'typ': 'JWT'})}.{_b64url(claims)}."
+
+
+def test_rejects_unsigned_forged_demo_and_legacy_fallback_tokens():
+    """Verify unsigned alg=none, demo-token-*, wrong-key, and legacy fallback secrets are rejected."""
+    victim_id = f"victim-{uuid.uuid4().hex[:8]}"
+    unsigned_token = _make_unsigned_alg_none_jwt(
+        {
+            "iss": auth.CYCLOPS_JWT_ISSUER,
+            "aud": auth.CYCLOPS_JWT_AUDIENCE,
+            "purpose": auth.CYCLOPS_JWT_PURPOSE,
+            "sub": victim_id,
+            "jti": "tx_forged",
+            "session_id": "tx_forged",
+            "transaction_id": "tx_forged",
+            "security_tier": 2,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 3600,
+        }
+    )
+
+    legacy_secrets = [
+        "sentinel-auth-secret-key-32-bytes-minimum!",
+        "sentinel-push-auth-secret-change-in-production",
+        "super-secret-jwt-token-with-at-least-32-bytes-long",
+        "your-super-secret-jwt-token-with-at-least-32-characters-long",
+        "wrong-signing-key-32-bytes-long-00000000",
+    ]
+    forged_tokens = [
+        unsigned_token,
+        f"demo-token-{victim_id}",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ2aWN0aW0ifQ.",
+    ] + [
+        jwt.encode(
+            {
+                "iss": auth.CYCLOPS_JWT_ISSUER,
+                "aud": auth.CYCLOPS_JWT_AUDIENCE,
+                "purpose": auth.CYCLOPS_JWT_PURPOSE,
+                "sub": victim_id,
+                "jti": "tx_legacy",
+                "session_id": "tx_legacy",
+                "transaction_id": "tx_legacy",
+                "security_tier": 2,
+                "iat": int(time.time()),
+                "exp": int(time.time()) + 3600,
+            },
+            secret,
+            algorithm="HS256",
+        )
+        for secret in legacy_secrets
+    ]
+
+    for tok in forged_tokens:
+        headers = {"Authorization": f"Bearer {tok}"}
+        assert client.get("/api/user/profile", headers=headers).status_code == 401
+        assert client.get("/api/security/devices", headers=headers).status_code == 401
+        assert client.get("/api/integrations/gmail/status", headers=headers).status_code == 401
+
+
+def test_rejects_unauthenticated_body_user_id_bypasses():
+    """Verify protected user endpoints cannot be accessed via unauthenticated userId payloads."""
+    victim_id = f"victim-{uuid.uuid4().hex[:8]}"
+    assert client.post("/api/user/profile", json={"userId": victim_id, "displayName": "Pwned"}).status_code == 401
+    assert client.request("DELETE", "/api/user/account", json={"userId": victim_id}).status_code == 401
+    assert (
+        client.post(
+            "/api/user/avatar",
+            files={"avatar": ("a.png", b"png", "image/png")},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            "/api/user/check-username?username=alice_test",
+            headers={"Authorization": f"Bearer demo-token-{victim_id}"},
+        ).status_code
+        == 401
+    )
+
+
+def test_rejects_supabase_gate1_token_on_two_channel_routes(monkeypatch):
+    """Verify valid Gate-1 Supabase JWTs are rejected on all two-channel protected routes."""
+    supabase_secret = "supabase-gate1-only-secret-at-least-32-bytes!"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", supabase_secret)
+
+    uid = str(uuid.uuid4())
+    gate1_token = jwt.encode(
+        {
+            "sub": uid,
+            "email": "gate1@example.com",
+            "aud": "authenticated",
+            "role": "authenticated",
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 3600,
+        },
+        supabase_secret,
+        algorithm="HS256",
+    )
+    headers = {"Authorization": f"Bearer {gate1_token}"}
+
+    # Valid for Gate-1 verification helper itself
+    verified_claims = auth.verify_supabase_gate1_token(f"Bearer {gate1_token}")
+    assert verified_claims["sub"] == uid
+
+    # Rejected on ALL two-channel endpoints
+    assert client.get("/api/user/profile", headers=headers).status_code == 401
+    assert client.get("/api/security/passkeys", headers=headers).status_code == 401
+    assert client.get("/api/security/devices", headers=headers).status_code == 401
+    assert client.get("/api/security/sessions", headers=headers).status_code == 401
+    assert client.get("/api/integrations/gmail/status", headers=headers).status_code == 401
+
+
+def test_supabase_gate1_token_verification_hs256_jwks_and_fail_closed(monkeypatch):
+    """Verify Supabase Gate-1 HS256, ES256 (JWKS), domain separation, and fail-closed config errors."""
+    from fastapi import HTTPException
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    # 1. Fail closed if HS256 token submitted without SUPABASE_JWT_SECRET
+    monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
+    hs256_tok = jwt.encode(
+        {"sub": "u-1", "aud": "authenticated", "exp": int(time.time()) + 300},
+        "some-supabase-secret-at-least-32-bytes!",
+        algorithm="HS256",
+    )
+    with pytest.raises(HTTPException) as missing_secret_exc:
+        auth.verify_supabase_gate1_token(hs256_tok)
+    assert missing_secret_exc.value.status_code == 503
+
+    # 2. Reject Cyclops two-channel token presented to Supabase Gate-1 verifier
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", "separate-supabase-jwt-secret-32-bytes-long!")
+    with pytest.raises(HTTPException) as domain_exc:
+        auth.verify_supabase_gate1_token(
+            jwt.encode(
+                {
+                    "sub": "u-cyclops",
+                    "aud": "authenticated",
+                    "purpose": auth.CYCLOPS_JWT_PURPOSE,
+                    "exp": int(time.time()) + 300,
+                },
+                "separate-supabase-jwt-secret-32-bytes-long!",
+                algorithm="HS256",
+            )
+        )
+    assert domain_exc.value.status_code == 401
+
+    # 3. Verify ES256 Supabase token via mocked PyJWKClient & SUPABASE_URL
+    priv_ec = ec.generate_private_key(ec.SECP256R1())
+    pub_ec = priv_ec.public_key()
+    es256_tok = jwt.encode(
+        {
+            "sub": "u-es256",
+            "aud": "authenticated",
+            "iss": "https://example-project.supabase.co/auth/v1",
+            "email": "ec@example.com",
+            "exp": int(time.time()) + 300,
+        },
+        priv_ec,
+        algorithm="ES256",
+        headers={"kid": "kid-1"},
+    )
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_SUPABASE_URL", raising=False)
+    with pytest.raises(HTTPException) as missing_url_exc:
+        auth.verify_supabase_gate1_token(es256_tok)
+    assert missing_url_exc.value.status_code == 503
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example-project.supabase.co")
+    fake_jwk_client = MagicMock()
+    fake_jwk_client.get_signing_key_from_jwt.return_value = MagicMock(key=pub_ec)
+    with patch("app.auth._get_jwk_client", return_value=fake_jwk_client):
+        claims = auth.verify_supabase_gate1_token(es256_tok)
+    assert claims["sub"] == "u-es256"
+
+
+def test_cyclops_signing_key_fails_closed_when_missing_weak_or_reused(monkeypatch):
+    """Verify server fails closed (503) if CYCLOPS_SESSION_SIGNING_KEY is missing, weak, or reused."""
+    valid_token = make_jwt("u-failclosed", "failclosed@example.com")
+    headers = {"Authorization": f"Bearer {valid_token}"}
+
+    # Missing key
+    monkeypatch.delenv("CYCLOPS_SESSION_SIGNING_KEY", raising=False)
+    assert client.get("/api/user/profile", headers=headers).status_code == 503
+
+    # Weak (< 32 bytes) key
+    monkeypatch.setenv("CYCLOPS_SESSION_SIGNING_KEY", "too-short-key")
+    assert client.get("/api/user/profile", headers=headers).status_code == 503
+
+    # Reused with SUPABASE_JWT_SECRET
+    reused_key = "shared-secret-key-must-be-at-least-32-bytes-long!"
+    monkeypatch.setenv("CYCLOPS_SESSION_SIGNING_KEY", reused_key)
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", reused_key)
+    assert client.get("/api/user/profile", headers=headers).status_code == 503
+
+
+def test_forged_logout_cannot_revoke_victim_session():
+    """Verify unsigned/forged tokens on POST /api/auth/logout are rejected and do not revoke victim session."""
+    victim_token = make_jwt("victim-logout", "victim.logout@example.com")
+    victim_claims = auth.decode_cyclops_two_channel_token(victim_token)
+
+    unsigned_logout = _make_unsigned_alg_none_jwt(
+        {
+            "iss": auth.CYCLOPS_JWT_ISSUER,
+            "aud": auth.CYCLOPS_JWT_AUDIENCE,
+            "purpose": auth.CYCLOPS_JWT_PURPOSE,
+            "sub": "victim-logout",
+            "jti": victim_claims["session_id"],
+            "session_id": victim_claims["session_id"],
+            "transaction_id": victim_claims["transaction_id"],
+            "security_tier": 2,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 3600,
+        }
+    )
+    attack_resp = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {unsigned_logout}"})
+    assert attack_resp.status_code in (200, 401)
+    if attack_resp.status_code == 200:
+        assert attack_resp.json()["revoked"] is False
+
+    # Victim's genuine session MUST remain active
+    assert client.get("/api/user/profile", headers={"Authorization": f"Bearer {victim_token}"}).status_code == 200
+
+    # Victim's own logout succeeds and revokes the session
+    ok_logout = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {victim_token}"})
+    assert ok_logout.status_code == 200
+    assert ok_logout.json()["revoked"] is True
+    assert client.get("/api/user/profile", headers={"Authorization": f"Bearer {victim_token}"}).status_code == 401

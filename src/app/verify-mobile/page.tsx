@@ -229,12 +229,12 @@ function VerifyMobileContent() {
     setPushEnrollError(null);
 
     try {
-      const pushRes = await subscribeToWebPush(challengeData.userId);
+      const pushRes = await subscribeToWebPush(challengeData.userId, { mobileToken: token });
       if (!pushRes.success) {
         throw new Error(pushRes.error || 'Failed to subscribe to Web Push.');
       }
 
-      const devRes = await registerMobileDevice(challengeData.userId, 'Mobile Browser');
+      const devRes = await registerMobileDevice(challengeData.userId, 'Mobile Browser', { mobileToken: token });
       if (!devRes.success) {
         throw new Error(devRes.error || 'Failed to enroll mobile device.');
       }
@@ -436,8 +436,8 @@ function VerifyMobileContent() {
             </div>
             <p className="text-[11px] leading-relaxed">{errorMessage}</p>
 
-            {/* Quick action to switch to registration if passkey was missing */}
-            {!isRegisterMode && (
+            {/* Quick action to switch to registration ONLY if user does not yet have a registered passkey */}
+            {!isRegisterMode && !challengeData?.hasRegisteredPasskey && (
               <button
                 type="button"
                 onClick={() => {
@@ -533,8 +533,8 @@ function VerifyMobileContent() {
             )}
           </button>
 
-          {/* Toggle between register and authenticate if needed */}
-          {!isRegisterMode && (
+          {/* Allow switching to first-time registration only when no passkey exists on account */}
+          {!isRegisterMode && !challengeData?.hasRegisteredPasskey && (
             <button
               type="button"
               onClick={() => {

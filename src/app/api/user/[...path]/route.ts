@@ -19,12 +19,10 @@ async function forwardUserRequest(request: NextRequest, pathParts: string[]) {
     }
   });
 
-  // Inject session token from cookie if Authorization header is missing
-  if (!headers.get('authorization')) {
-    const sessionCookie = request.cookies.get('sentinel_session');
-    if (sessionCookie?.value) {
-      headers.set('Authorization', `Bearer ${sessionCookie.value}`);
-    }
+  // Prefer authoritative HttpOnly sentinel_session cookie over client headers
+  const sessionCookie = request.cookies.get('sentinel_session')?.value;
+  if (sessionCookie) {
+    headers.set('Authorization', `Bearer ${sessionCookie}`);
   }
 
   let body: BodyInit | undefined = undefined;

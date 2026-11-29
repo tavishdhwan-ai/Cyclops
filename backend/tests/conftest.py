@@ -7,7 +7,24 @@ Ensures:
 """
 import os
 import pytest
+import os
+import secrets
 from unittest.mock import patch
+
+
+@pytest.fixture(autouse=True, scope="session")
+def configure_test_session_signing_key():
+    """Provide an ephemeral Cyclops signing key for the test session."""
+    previous = os.environ.get("CYCLOPS_SESSION_SIGNING_KEY")
+    if not previous:
+        os.environ["CYCLOPS_SESSION_SIGNING_KEY"] = secrets.token_urlsafe(48)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("CYCLOPS_SESSION_SIGNING_KEY", None)
+        else:
+            os.environ["CYCLOPS_SESSION_SIGNING_KEY"] = previous
 
 
 @pytest.fixture(autouse=True, scope="session")

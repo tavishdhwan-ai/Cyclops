@@ -66,10 +66,14 @@ def enable_postgres_for_staging():
     """
     old_backend = os.environ.get("SENTINEL_DB_BACKEND")
     old_url = os.environ.get("SENTINEL_DATABASE_URL")
+    old_signing_key = os.environ.get("CYCLOPS_SESSION_SIGNING_KEY")
 
     os.environ["SENTINEL_DB_BACKEND"] = "postgres"
     if STAGING_URL:
         os.environ["SENTINEL_DATABASE_URL"] = STAGING_URL
+    if not old_signing_key:
+        import secrets as _secrets
+        os.environ["CYCLOPS_SESSION_SIGNING_KEY"] = _secrets.token_urlsafe(48)
 
     yield
 
@@ -82,6 +86,11 @@ def enable_postgres_for_staging():
         os.environ["SENTINEL_DATABASE_URL"] = old_url
     else:
         os.environ.pop("SENTINEL_DATABASE_URL", None)
+
+    if old_signing_key is not None:
+        os.environ["CYCLOPS_SESSION_SIGNING_KEY"] = old_signing_key
+    elif not old_signing_key:
+        os.environ.pop("CYCLOPS_SESSION_SIGNING_KEY", None)
 
 
 @pytest.fixture(scope="module")
@@ -657,6 +666,14 @@ def test_e2e_account_creation_and_auth_workflow():
         assert final_res["user"]["id"] == new_user_id
         assert final_res["user"]["email"] == test_email
 
+        # Step 7: Verify finalized PostgreSQL two-channel session passes authoritative Gmail auth guard
+        from app import auth as app_auth
+        verified_ctx = asyncio.run(
+            app_auth.get_verified_two_channel_session(authorization=f"Bearer {final_res['sessionToken']}")
+        )
+        assert verified_ctx.user_id == new_user_id
+        assert verified_ctx.transaction_id == tx_id
+
     finally:
         # Cleanup test records
         try:
@@ -777,4 +794,135 @@ def test_gmail_migration_006_persistence_and_rls_isolation(test_user_pair, monke
         postgres_database.delete_user_gmail_oauth_transactions(user_a)
         postgres_database.delete_gmail_connection(user_a)
         postgres_database.delete_gmail_connection(user_b)
+
+
+# ==============================================================================
+# 11. Atomic PostgreSQL Finalization & Passkey Enrollment Guard Staging Tests
+# ==============================================================================
+
+def test_postgres_atomic_concurrent_finalization_and_passkey_guard(test_user_pair):
+    """
+    Verifies against real staging PostgreSQL:
+    1. Concurrent finalization of the same auth_sessions transaction across multiple workers
+       yields strictly 1 winner via PostgreSQL UPDATE ... RETURNING * row lock (others fail).
+    2. Concurrent finalization of push_login_transactions yields strictly 1 winner.
+    3. Existing user with an active passkey in PostgreSQL cannot enroll another passkey
+       with email verification alone (PermissionError).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from cryptography.hazmat.primitives.asymmetric import ec
+    import cbor2
+    from webauthn.helpers import bytes_to_base64url
+    from app import push_auth_engine
+    from app.webauthn import WEBAUTHN_RP_ID, WEBAUTHN_ORIGIN
+
+    user_a, _ = test_user_pair
+    tx_id = f"tx_pg_race_{uuid.uuid4().hex}"
+    ptx_id = f"ptx_pg_race_{uuid.uuid4().hex}"
+    phone = f"+1415555{secrets.randbelow(9000) + 1000}"
+
+    try:
+        assert database.use_postgres() is True
+
+        # 1. Seed AUTHENTICATED two-channel transaction directly in PostgreSQL
+        auth_engine.start_auth_transaction(
+            email=f"race_{user_a[:8]}@sentinel.ai",
+            phone_number=phone,
+            transaction_id=tx_id,
+        )
+        asyncio.run(auth_engine.confirm_email_gate(transaction_id=tx_id, user_id=user_a))
+        pg_tx = postgres_database.load_transaction(tx_id)
+        pg_tx["mobileVerified"] = True
+        pg_tx["biometricVerified"] = True
+        pg_tx["state"] = auth_engine.STATE_AUTHENTICATED
+        postgres_database.save_transaction(pg_tx)
+
+        # Clear in-memory cache so every concurrent caller simulates an independent backend worker
+        with auth_engine._lock:
+            auth_engine._TRANSACTIONS.clear()
+
+        def _worker_finalize(_idx: int):
+            with auth_engine._lock:
+                auth_engine._TRANSACTIONS.pop(tx_id, None)
+            try:
+                res = auth_engine.finalize_computer_session(transaction_id=tx_id)
+                return ("ok", res["sessionToken"])
+            except Exception as exc:
+                return ("err", str(exc))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_worker_finalize, range(6)))
+
+        wins = [o for o in outcomes if o[0] == "ok"]
+        errs = [o for o in outcomes if o[0] == "err"]
+        assert len(wins) == 1, f"Expected strictly 1 winner in PostgreSQL race, got {outcomes}"
+        assert len(errs) == 5
+
+        # 2. Seed AUTHENTICATED push login transaction in PostgreSQL & race finalize_push_login_session
+        postgres_database.save_push_login_transaction(
+            {
+                "transactionId": ptx_id,
+                "userId": user_a,
+                "phoneNumber": phone,
+                "mobileTokenHash": hashlib.sha256(b"race_tok").hexdigest(),
+                "state": push_auth_engine.STATE_AUTHENTICATED,
+                "createdAt": time.time(),
+                "expiresAt": time.time() + 120,
+            }
+        )
+
+        def _worker_push_finalize(_idx: int):
+            try:
+                res = push_auth_engine.finalize_push_login_session(transaction_id=ptx_id)
+                return ("ok", res["sessionToken"])
+            except Exception as exc:
+                return ("err", str(exc))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            push_outcomes = list(pool.map(_worker_push_finalize, range(6)))
+
+        push_wins = [o for o in push_outcomes if o[0] == "ok"]
+        push_errs = [o for o in push_outcomes if o[0] == "err"]
+        assert len(push_wins) == 1, f"Expected strictly 1 push winner in PostgreSQL race, got {push_outcomes}"
+        assert len(push_errs) == 5
+
+        # 3. Verify existing passkey blocks email-only new passkey enrollment in PostgreSQL
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub = priv.public_key().public_numbers()
+        cose = cbor2.dumps({1: 2, 3: -7, -1: 1, -2: pub.x.to_bytes(32, "big"), -3: pub.y.to_bytes(32, "big")})
+        cred_existing = bytes_to_base64url(b"pg_existing_" + secrets.token_bytes(8))
+        postgres_database.save_verified_passkey_device(
+            user_id=user_a,
+            device_id=f"dev_pg_{secrets.token_hex(4)}",
+            credential_id=cred_existing,
+            public_key=bytes_to_base64url(cose),
+            sign_count=0,
+        )
+
+        tx_enroll_id = f"tx_pg_enr_{uuid.uuid4().hex}"
+        auth_engine.start_auth_transaction(
+            email=f"race_{user_a[:8]}@sentinel.ai",
+            phone_number=phone,
+            transaction_id=tx_enroll_id,
+        )
+        conf_enr = asyncio.run(auth_engine.confirm_email_gate(transaction_id=tx_enroll_id, user_id=user_a))
+        mob_enr = conf_enr["mobileVerificationUrl"].split("?t=")[-1]
+        with pytest.raises(PermissionError):
+            auth_engine.complete_mobile_registration_gate(
+                auth_engine.WebAuthnRegistrationPayload(
+                    mobileToken=mob_enr,
+                    credential={"id": "dummy", "rawId": "dummy", "type": "public-key", "response": {}},
+                )
+            )
+    finally:
+        try:
+            with postgres_database.get_pg_connection(STAGING_URL) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.auth_challenges WHERE user_id = %s;", (user_a,))
+                    cur.execute("DELETE FROM public.auth_sessions WHERE user_id = %s;", (user_a,))
+                    cur.execute("DELETE FROM public.push_login_transactions WHERE user_id = %s;", (user_a,))
+                    cur.execute("DELETE FROM public.registered_devices WHERE user_id = %s;", (user_a,))
+                conn.commit()
+        except Exception:
+            pass
 

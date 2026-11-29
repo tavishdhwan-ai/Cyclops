@@ -157,6 +157,9 @@ from app.auth import (
     UserProfileUpdate,
     AccountDeleteRequest,
     get_current_user,
+    get_verified_two_channel_session,
+    verify_supabase_gate1_token,
+    decode_cyclops_two_channel_token,
     get_user_profile,
     save_user_profile,
     delete_user_account,
@@ -175,26 +178,13 @@ async def get_profile_endpoint(user: UserContext = Depends(get_current_user)):
 @app.post("/api/user/profile", tags=["User Profile"])
 async def update_profile_endpoint(
     payload: UserProfileUpdate,
-    user: Optional[UserContext] = Depends(lambda: None),
-    authorization: Optional[str] = Header(None, alias="Authorization"),
+    user: UserContext = Depends(get_current_user),
 ):
     """
     Update personal onboarding preferences and display name.
-    Enforces user data isolation and ownership checks.
+    Enforces verified two-channel authentication and user ownership checks.
     """
-    target_user_id: Optional[str] = None
-
-    if authorization:
-        user_ctx = await get_current_user(authorization)
-        target_user_id = user_ctx.user_id
-    elif payload.userId:
-        # Fallback in local development without header
-        target_user_id = payload.userId
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to update profile.",
-        )
+    target_user_id = user.user_id
 
     # Prevent modifying another user's profile
     if payload.userId and payload.userId != target_user_id:
@@ -214,26 +204,19 @@ async def update_profile_endpoint(
 @app.delete("/api/user/account", tags=["User Profile"])
 async def delete_account_endpoint(
     payload: Optional[AccountDeleteRequest] = None,
-    authorization: Optional[str] = Header(None, alias="Authorization"),
+    user: UserContext = Depends(get_current_user),
 ):
     """
     Permanently erase user profile and associated account data.
-    Enforces server-side authorization check.
+    Enforces verified server-side authorization and ownership checks.
     """
-    target_user_id: Optional[str] = None
-
-    if authorization:
-        user_ctx = await get_current_user(authorization)
-        target_user_id = user_ctx.user_id
-    elif payload and payload.userId:
-        target_user_id = payload.userId
-    else:
+    if payload and payload.userId and payload.userId != user.user_id:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to delete account.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Cannot delete another user's account.",
         )
 
-    deleted = delete_user_account(target_user_id)
+    deleted = delete_user_account(user.user_id)
     return {
         "status": "success",
         "deleted": deleted,
@@ -248,15 +231,12 @@ async def check_username_endpoint(
 ):
     """
     Check if a given username is valid and available across all accounts.
-    Allows current user to keep their own username if editing.
+    Allows an authenticated user to keep their own username when editing.
     """
     exclude_user_id = None
     if authorization:
-        try:
-            user_ctx = await get_current_user(authorization)
-            exclude_user_id = user_ctx.user_id
-        except Exception:
-            pass
+        user_ctx = await get_current_user(authorization)
+        exclude_user_id = user_ctx.user_id
 
     clean_user = username.strip().lower()
     is_avail = database.check_username_available(clean_user, exclude_user_id=exclude_user_id)
@@ -269,18 +249,8 @@ async def check_username_endpoint(
 @app.post("/api/user/avatar", tags=["User Profile"])
 async def upload_avatar_endpoint(
     file: UploadFile = File(...),
-    authorization: Optional[str] = Header(None, alias="Authorization"),
+    user_ctx: UserContext = Depends(get_current_user),
 ):
-    """
-    Accepts an uploaded image file (JPEG, PNG, WEBP), validates size (<= 5MB),
-    and stores it as a secure data URL in the user's profile.
-    """
-    if not authorization:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to upload profile avatar.",
-        )
-    user_ctx = await get_current_user(authorization)
 
     allowed_types = {"image/jpeg", "image/png", "image/webp", "image/gif"}
     content_type = file.content_type or ""
@@ -426,7 +396,10 @@ async def update_security_preferences_endpoint(
 # Sentinel AI Authoritative Dual-Channel Authentication Endpoints
 # ==============================================================================
 
+from urllib.parse import urlparse
+from app.webauthn import WEBAUTHN_ORIGIN
 from app.auth_engine import (
+    APP_PUBLIC_URL,
     StartAuthRequest,
     VerifyCallbackRequest,
     WebAuthnVerificationPayload,
@@ -440,7 +413,26 @@ from app.auth_engine import (
     finalize_computer_session,
     get_transaction_status,
     revoke_session,
+    resolve_pre_session_mobile_token,
 )
+
+
+def _resolve_trusted_app_origin(request: Request) -> Optional[str]:
+    """Allow-listed origin extractor preventing hostile Origin/Referer header poisoning."""
+    raw_header = request.headers.get("origin") or request.headers.get("referer")
+    if not raw_header:
+        return None
+    parsed = urlparse(raw_header)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    candidate = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    allowed = {
+        APP_PUBLIC_URL.rstrip("/"),
+        WEBAUTHN_ORIGIN.rstrip("/"),
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    }
+    return candidate if candidate in allowed else None
 
 
 @app.post("/api/auth/start", tags=["Sentinel Auth"])
@@ -483,16 +475,39 @@ async def auth_start_endpoint(
 async def auth_confirm_email_endpoint(
     payload: VerifyCallbackRequest,
     request: Request,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
     """
-    Step 2: Gate 1 confirmation. Marks email verified and issues WhatsApp mobile challenge.
+    Step 2: Gate 1 confirmation. Requires a cryptographically verified Supabase Gate-1
+    access token matching the transaction email before advancing and issuing the mobile challenge.
     """
+    supa_claims = verify_supabase_gate1_token(authorization)
+    if supa_claims.get("is_anonymous"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Anonymous Supabase sessions cannot satisfy Gate 1 verification.",
+        )
+
+    verified_user_id = str(supa_claims.get("sub") or "").strip()
+    verified_email = str(supa_claims.get("email") or "").strip().lower()
+    if not verified_user_id or not verified_email:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Verified Supabase token is missing required user email identity claims.",
+        )
+
+    if payload.userId and str(payload.userId).strip() != verified_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Supplied userId does not match the verified Supabase identity.",
+        )
+
     try:
-        app_origin = request.headers.get("origin") or request.headers.get("referer")
         result = await confirm_email_gate(
             transaction_id=payload.transactionId,
-            user_id=payload.userId,
-            override_app_url=app_origin.rstrip("/") if app_origin else None,
+            user_id=verified_user_id,
+            override_app_url=_resolve_trusted_app_origin(request),
+            verified_email=verified_email,
         )
         return result
     except ValueError as e:
@@ -531,19 +546,39 @@ async def auth_webauthn_register_endpoint(
     payload: WebAuthnRegistrationPayload,
     request: Request,
     user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
     """
-    Submits WebAuthn attestation for first-time platform passkey registration.
-    Validates attestation, saves credential, consumes challenge, completes Gate 2.
+    Submits WebAuthn attestation for platform passkey registration.
+    First-time accounts require verified email mobileToken; accounts that already
+    have a passkey additionally require an existing passkey assertion or a freshly
+    authenticated two-channel session (<= 10 minutes old).
     """
+    reauth_user_id: Optional[str] = None
+    if authorization:
+        session_ctx = await get_verified_two_channel_session(authorization=authorization)
+        raw_tok = authorization.strip()
+        if raw_tok.lower().startswith("bearer "):
+            raw_tok = raw_tok[7:].strip()
+        claims = decode_cyclops_two_channel_token(raw_tok)
+        if int(time.time()) - int(claims.get("iat") or 0) > 600:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Recent two-channel biometric reauthentication is required to enroll an additional passkey.",
+            )
+        reauth_user_id = session_ctx.user_id
+
     ip_address = request.client.host if request.client else None
     try:
         result = complete_mobile_registration_gate(
             payload=payload,
             user_agent=user_agent,
             ip_address=ip_address,
+            reauthenticated_user_id=reauth_user_id,
         )
         return result
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
@@ -633,7 +668,8 @@ class PushSubscriptionModel(BaseModel):
 
 
 class PushSubscribeRequest(BaseModel):
-    userId: str
+    userId: Optional[str] = None
+    mobileToken: Optional[str] = None
     subscription: PushSubscriptionModel
     deviceId: Optional[str] = None
     userAgent: Optional[str] = None
@@ -641,12 +677,47 @@ class PushSubscribeRequest(BaseModel):
 
 class DeviceRegisterRequest(BaseModel):
     deviceId: str
-    userId: str
+    userId: Optional[str] = None
+    mobileToken: Optional[str] = None
     deviceName: Optional[str] = "Mobile Device"
     deviceType: Optional[str] = "mobile"
     platform: Optional[str] = "Unknown"
     credentialId: Optional[str] = None
     publicKey: Optional[str] = None
+
+
+async def _resolve_device_or_push_actor(
+    authorization: Optional[str],
+    mobile_token: Optional[str],
+    claimed_user_id: Optional[str],
+) -> str:
+    """
+    Authorizes device metadata or push subscription operations using either:
+    - An authenticated Cyclops two-channel session Bearer JWT, OR
+    - An active, unconsumed pre-session mobile challenge token (?t=...) bound to the user.
+    Never accepts unauthenticated userId-only requests.
+    """
+    if authorization:
+        session_ctx = await get_verified_two_channel_session(authorization=authorization)
+        authorized_uid = session_ctx.user_id
+    elif mobile_token:
+        try:
+            authorized_uid = resolve_pre_session_mobile_token(mobile_token)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or a valid mobile verification challenge is required.",
+        )
+
+    if claimed_user_id and str(claimed_user_id).strip() != str(authorized_uid):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to register devices or push subscriptions for another user.",
+        )
+
+    return str(authorized_uid)
 
 
 @app.get("/api/auth/push/vapid-public-key", tags=["Web Push"])
@@ -656,19 +727,37 @@ async def push_vapid_key_endpoint():
 
 
 @app.post("/api/auth/push/subscribe", tags=["Web Push"])
-async def push_subscribe_endpoint(payload: PushSubscribeRequest):
-    """Registers or updates a user's browser push subscription."""
+async def push_subscribe_endpoint(
+    payload: PushSubscribeRequest,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
+    """Registers or updates a browser push subscription for an authorized session or mobile challenge."""
+    actor_uid = await _resolve_device_or_push_actor(authorization, payload.mobileToken, payload.userId)
+    endpoint = str(payload.subscription.endpoint or "").strip()
+    if not endpoint.startswith("https://") or len(endpoint) < 16:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Push subscription endpoint must be a valid HTTPS URL.",
+        )
+    if not payload.subscription.keys.p256dh.strip() or not payload.subscription.keys.auth.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Push subscription keys are required.",
+        )
+
     try:
         sub_record = {
-            "user_id": payload.userId,
-            "endpoint": payload.subscription.endpoint,
-            "p256dh": payload.subscription.keys.p256dh,
-            "auth": payload.subscription.keys.auth,
+            "user_id": actor_uid,
+            "endpoint": endpoint,
+            "p256dh": payload.subscription.keys.p256dh.strip(),
+            "auth": payload.subscription.keys.auth.strip(),
             "device_id": payload.deviceId,
             "user_agent": payload.userAgent,
         }
         save_push_subscription(sub_record)
         return {"success": True, "message": "Push subscription registered."}
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except Exception as e:
         logger.error(f"Error subscribing to push: {e}")
         raise HTTPException(
@@ -678,20 +767,36 @@ async def push_subscribe_endpoint(payload: PushSubscribeRequest):
 
 
 @app.post("/api/auth/devices/register", tags=["Device Registration"])
-async def device_register_endpoint(payload: DeviceRegisterRequest):
-    """Enrolls a trusted mobile device and platform authenticator credential."""
+async def device_register_endpoint(
+    payload: DeviceRegisterRequest,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
+    """
+    Enrolls trusted mobile device metadata for push/UX association.
+    Requires verified session or active mobile challenge token; never accepts raw passkey keys.
+    """
+    if payload.credentialId is not None or payload.publicKey is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Passkey credentials cannot be enrolled via metadata registration; complete WebAuthn attestation instead.",
+        )
+
+    actor_uid = await _resolve_device_or_push_actor(authorization, payload.mobileToken, payload.userId)
+    if not payload.deviceId or not payload.deviceId.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="deviceId is required.")
+
     try:
         device_record = {
-            "device_id": payload.deviceId,
-            "user_id": payload.userId,
+            "device_id": payload.deviceId.strip(),
+            "user_id": actor_uid,
             "device_name": payload.deviceName or "Mobile Device",
             "device_type": payload.deviceType or "mobile",
             "platform": payload.platform or "Unknown",
-            "credential_id": payload.credentialId,
-            "public_key": payload.publicKey,
         }
         register_device(device_record)
         return {"success": True, "message": "Device registered successfully."}
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except Exception as e:
         logger.error(f"Error registering device: {e}")
         raise HTTPException(
@@ -701,10 +806,19 @@ async def device_register_endpoint(payload: DeviceRegisterRequest):
 
 
 @app.get("/api/auth/devices/{user_id}", tags=["Device Registration"])
-async def list_user_devices_endpoint(user_id: str):
-    """Lists enrolled mobile devices for an authenticated user."""
-    devices = get_devices_for_user(user_id)
-    return {"userId": user_id, "devices": devices}
+async def list_user_devices_endpoint(
+    user_id: str,
+    user: UserContext = Depends(get_current_user),
+):
+    """Lists enrolled mobile devices strictly for the authenticated owning user."""
+    if str(user_id).strip() != str(user.user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to access devices for another user.",
+        )
+    devices = get_devices_for_user(user.user_id)
+    safe_devices = [{k: v for k, v in d.items() if k != "publicKey"} for d in devices]
+    return {"userId": user.user_id, "devices": safe_devices}
 
 
 # ==============================================================================

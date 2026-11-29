@@ -24,11 +24,14 @@ from typing import Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 
 import httpx
-import jwt
-from fastapi import Header, HTTPException, status
+from fastapi import status
 
 from app import database
 from app import auth_engine
+from app.auth import (
+    TwoChannelSessionContext as CyclopsSessionContext,
+    get_verified_two_channel_session as get_verified_cyclops_session,
+)
 from app.gmail_crypto import (
     GmailConfigurationError,
     GmailDecryptionError,
@@ -57,14 +60,6 @@ _ACCESS_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
 _CACHE_LOCK = threading.RLock()
 _USER_ASYNC_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 _ASYNC_LOCKS_GUARD = threading.Lock()
-
-
-@dataclass(frozen=True)
-class CyclopsSessionContext:
-    user_id: str
-    email: str
-    session_id: str
-    transaction_id: str
 
 
 @dataclass(frozen=True)
@@ -236,121 +231,6 @@ def _record_gmail_audit(
         details=details or {},
         ip_address=ip_address,
         user_agent=user_agent,
-    )
-
-
-# ==============================================================================
-# Strict Two-Channel Cyclops Session Dependency
-# ==============================================================================
-
-async def get_verified_cyclops_session(
-    authorization: Optional[str] = Header(None, alias="Authorization"),
-) -> CyclopsSessionContext:
-    """
-    FastAPI dependency enforcing an existing, fully authenticated two-channel
-    Cyclops session (`sentinel_session`).
-
-    Rejects:
-    - Missing or malformed tokens
-    - Unsigned or invalidly signed JWTs
-    - Gate-1-only Supabase tokens (missing session_id, transaction_id, or security_tier < 2)
-    - Revoked or unauthenticated auth_sessions records
-    """
-    if not authorization:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Full two-channel Cyclops authentication is required.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    raw_token = authorization.strip()
-    if raw_token.lower().startswith("bearer "):
-        raw_token = raw_token[7:].strip()
-
-    if not raw_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Cyclops session bearer token.",
-        )
-
-    secret = os.getenv("SUPABASE_JWT_SECRET") or auth_engine.SUPABASE_JWT_SECRET
-    try:
-        claims = jwt.decode(
-            raw_token,
-            secret,
-            algorithms=["HS256"],
-            options={"verify_aud": False, "require": ["sub", "exp"]},
-        )
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Cyclops session has expired. Please sign in again.",
-        )
-    except jwt.InvalidTokenError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session token.",
-        )
-
-    user_id = str(claims.get("sub") or "").strip()
-    session_id = str(claims.get("session_id") or "").strip()
-    transaction_id = str(claims.get("transaction_id") or "").strip()
-    security_tier = int(claims.get("security_tier") or 0)
-
-    if not user_id or not session_id or not transaction_id or security_tier < 2:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Gmail integration requires a completed two-channel biometric Cyclops session.",
-        )
-
-    # Check in-memory revocation table from auth_engine.revoke_session
-    with auth_engine._lock:
-        mem_sess = auth_engine._ACTIVE_SESSIONS.get(session_id)
-        if mem_sess and mem_sess.get("isRevoked"):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Cyclops session has been revoked.",
-            )
-
-    # Verify authoritative DB transaction record
-    tx = database.load_transaction(transaction_id)
-    if not tx:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Associated Cyclops session record was not found.",
-        )
-
-    if tx.get("isRevoked") or tx.get("state") == auth_engine.STATE_REVOKED:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="This Cyclops session has been revoked.",
-        )
-
-    if not (tx.get("emailVerified") and tx.get("mobileVerified") and tx.get("biometricVerified")):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Two-channel verification is incomplete for this session.",
-        )
-
-    if tx.get("state") != auth_engine.STATE_AUTHENTICATED:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Cyclops session is not in an authenticated state.",
-        )
-
-    tx_uid = _normalize_id_for_comparison(tx.get("userId"))
-    claim_uid = _normalize_id_for_comparison(user_id)
-    if not tx_uid or tx_uid != claim_uid:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Session ownership mismatch.",
-        )
-
-    return CyclopsSessionContext(
-        user_id=user_id,
-        email=str(claims.get("email") or tx.get("email") or ""),
-        session_id=session_id,
-        transaction_id=transaction_id,
     )
 
 

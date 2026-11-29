@@ -316,3 +316,50 @@ def test_push_login_rate_limiting():
         r = client.post("/api/auth/push-login/start", json={"phoneNumber": phone})
         responses.append(r.status_code)
     assert 429 in responses
+
+
+def test_push_login_atomic_concurrent_finalization():
+    """Verify two concurrent /api/auth/push-login/complete requests yield exactly 1 success and 0 duplicates."""
+    from concurrent.futures import ThreadPoolExecutor
+    from app import push_auth_engine
+
+    with push_auth_engine._engine_lock:
+        push_auth_engine._RATE_LIMITS.clear()
+
+    user = setup_test_user_with_passkey_and_push(phone="+14155557654", user_id="usr_concurrent_push")
+    start_res = client.post("/api/auth/push-login/start", json={"phoneNumber": user["phoneNumber"]})
+    assert start_res.status_code == 200
+    tx_id = start_res.json()["transactionId"]
+    mob_tok = start_res.json()["mobileApprovalUrl"].split("tok=")[1]
+
+    app_res = client.post("/api/auth/push-login/approve", json={"transactionId": tx_id, "token": mob_tok})
+    challenge = app_res.json()["webauthnOptions"]["challenge"]
+    assertion = _generate_test_assertion(
+        private_key=user["privateKey"],
+        cred_id=base64url_to_bytes(user["credentialId"]),
+        challenge=challenge,
+        sign_count=15,
+    )
+    assert client.post(
+        "/api/auth/push-login/verify-passkey",
+        json={
+            "transactionId": tx_id,
+            "token": mob_tok,
+            "credentialId": user["credentialId"],
+            "clientDataJSON": assertion["response"]["clientDataJSON"],
+            "authenticatorData": assertion["response"]["authenticatorData"],
+            "signature": assertion["response"]["signature"],
+        },
+    ).status_code == 200
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda _: client.post("/api/auth/push-login/complete", json={"transactionId": tx_id}),
+                range(6),
+            )
+        )
+
+    statuses = [r.status_code for r in results]
+    assert statuses.count(200) == 1, f"Expected strictly 1 winner, got {statuses}"
+    assert statuses.count(400) == 5

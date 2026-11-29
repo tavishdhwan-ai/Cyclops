@@ -89,20 +89,16 @@ def _create_authenticated_user_session(user_id: Optional[str] = None, email: Opt
         }
     )
 
-    secret = os.getenv("SUPABASE_JWT_SECRET") or auth_engine.SUPABASE_JWT_SECRET
-    token = jwt.encode(
-        {
-            "sub": uid,
-            "session_id": sess_id,
-            "transaction_id": tx_id,
-            "email": user_email,
-            "role": "authenticated",
-            "security_tier": 2,
-            "iat": int(now),
-            "exp": int(now) + 3600,
-        },
-        secret,
-        algorithm="HS256",
+    from app import auth
+
+    token = auth.issue_cyclops_session_jwt(
+        user_id=uid,
+        session_id=sess_id,
+        transaction_id=tx_id,
+        email=user_email,
+        phone_number="+14155550101",
+        security_tier=2,
+        ttl_seconds=3600,
     )
     return uid, sess_id, tx_id, token
 
@@ -202,8 +198,8 @@ def test_gmail_endpoints_reject_unauthenticated_and_incomplete_sessions():
     assert client.get("/api/integrations/gmail/status").status_code == 401
     assert client.post("/api/integrations/gmail/start", json={"privacyConsentAccepted": True}).status_code == 401
 
-    # Gate-1-only Supabase-like JWT (lacks session_id / security_tier 2)
-    secret = os.getenv("SUPABASE_JWT_SECRET") or auth_engine.SUPABASE_JWT_SECRET
+    # Gate-1-only Supabase-like JWT (even if signed with a valid HS256 secret, must be rejected)
+    supabase_test_secret = "test-supabase-gate1-only-secret-at-least-32-bytes!"
     gate1_token = jwt.encode(
         {
             "sub": str(uuid.uuid4()),
@@ -212,7 +208,7 @@ def test_gmail_endpoints_reject_unauthenticated_and_incomplete_sessions():
             "role": "authenticated",
             "exp": int(time.time()) + 3600,
         },
-        secret,
+        supabase_test_secret,
         algorithm="HS256",
     )
     res_gate1 = client.get("/api/integrations/gmail/status", headers=_auth_headers(gate1_token))
@@ -351,7 +347,7 @@ def test_successful_gmail_oauth_callback_persistence_and_pkce_verification():
 
 def test_invalid_expired_and_cross_user_state_rejected():
     """Rejects unknown state, expired state, and state redeemed by a different user or session."""
-    uid_a, _, _, token_a = _create_authenticated_user_session()
+    uid_a, sess_a, _, token_a = _create_authenticated_user_session()
     uid_b, _, _, token_b = _create_authenticated_user_session()
 
     # 1. Invalid state
@@ -409,7 +405,7 @@ def test_invalid_expired_and_cross_user_state_rejected():
         {
             "stateHash": gmail_service._hash_state(expired_raw),
             "userId": uid_a,
-            "sessionId": jwt.decode(token_a, options={"verify_signature": False})["session_id"],
+            "sessionId": sess_a,
             "codeVerifierEncrypted": gmail_crypto.encrypt_secret("verifier_" * 6, uid_a, "pkce_verifier"),
             "redirectUri": TEST_REDIRECT_URI,
             "expiresAt": time.time() - 10,
@@ -810,3 +806,271 @@ def test_cross_user_isolation_and_disconnect_lifecycle():
     tx_row = database.load_transaction(tx_a)
     assert tx_row is not None and tx_row["isRevoked"] is False
     assert client.get("/api/user/profile", headers=_auth_headers(token_a)).status_code == 200
+
+
+# ==============================================================================
+# 5. End-to-End Real Auth Engine -> Gmail Session Validation Regression Tests
+# ==============================================================================
+
+def test_real_email_and_biometric_auth_engine_session_accesses_gmail(monkeypatch):
+    """
+    Regression Test:
+    Obtains a genuine Cyclops sessionToken via the full /api/auth/* two-channel
+    workflow (start -> confirm-email -> mobile WebAuthn verify -> complete),
+    simulates backend cache eviction/restart, and verifies /api/integrations/gmail/status
+    succeeds cleanly, while logout and incomplete/expired states are rejected.
+    """
+    import json as _json
+    import cbor2
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes
+    from webauthn.helpers import bytes_to_base64url
+    from app.webauthn import WEBAUTHN_RP_ID, WEBAUTHN_ORIGIN
+
+    supa_secret = "test-supabase-gmail-e2e-secret-32-bytes-minimum!"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", supa_secret)
+    test_email = f"e2e_gmail_{secrets.token_hex(4)}@cyclops.test"
+    test_phone = "+14155550188"
+    uid = str(uuid.uuid4())
+
+    # Enroll real EC P-256 passkey for this user
+    priv_key = ec.generate_private_key(ec.SECP256R1())
+    pub_nums = priv_key.public_key().public_numbers()
+    cose_key = {1: 2, 3: -7, -1: 1, -2: pub_nums.x.to_bytes(32, "big"), -3: pub_nums.y.to_bytes(32, "big")}
+    cred_id = bytes_to_base64url(b"e2e_gmail_cred_" + secrets.token_bytes(8))
+    database.save_verified_passkey_device(
+        user_id=uid,
+        device_id=f"dev_gmail_e2e_{secrets.token_hex(4)}",
+        credential_id=cred_id,
+        public_key=bytes_to_base64url(cbor2.dumps(cose_key)),
+        sign_count=0,
+        device_name="Gmail E2E Phone",
+        platform="Android",
+    )
+
+    # 1. Start auth transaction
+    start_res = client.post(
+        "/api/auth/start",
+        json={"email": test_email, "phoneNumber": test_phone},
+    )
+    assert start_res.status_code == 200
+    tx_id = start_res.json()["transactionId"]
+
+    # Unauthenticated confirm-email MUST be rejected
+    assert client.post("/api/auth/confirm-email", json={"transactionId": tx_id, "email": test_email}).status_code == 401
+
+    # 2. Confirm Gate 1 (Email) with verified Supabase Gate-1 token
+    supa_tok = jwt.encode(
+        {"sub": uid, "email": test_email, "aud": "authenticated", "role": "authenticated", "exp": int(time.time()) + 600},
+        supa_secret,
+        algorithm="HS256",
+    )
+    conf_res = client.post(
+        "/api/auth/confirm-email",
+        json={"transactionId": tx_id, "email": test_email},
+        headers=_auth_headers(supa_tok),
+    )
+    assert conf_res.status_code == 200
+
+    # Gate-1-only transaction must NOT be able to finalize or access Gmail
+    premature = client.post("/api/auth/complete", json={"transactionId": tx_id})
+    assert premature.status_code == 400
+
+    # 3. Complete Gate 2 (Real signed Mobile Biometric assertion via HTTP endpoint)
+    known_mobile_tok = "mob_gmail_e2e_" + secrets.token_hex(8)
+    known_hash = auth_engine.hash_token(known_mobile_tok)
+    expected_challenge = None
+    with auth_engine._lock:
+        for ch in list(auth_engine._CHALLENGES.values()):
+            if ch["transactionId"] == tx_id:
+                ch["tokenHash"] = known_hash
+                auth_engine._CHALLENGES[known_hash] = ch
+                expected_challenge = ch["webauthnChallenge"]
+                break
+    assert expected_challenge is not None
+
+    client_data_bytes = _json.dumps(
+        {
+            "type": "webauthn.get",
+            "challenge": expected_challenge,
+            "origin": WEBAUTHN_ORIGIN,
+        }
+    ).encode("utf-8")
+    rp_hash = hashlib.sha256(WEBAUTHN_RP_ID.encode("utf-8")).digest()
+    auth_data_bytes = rp_hash + bytes([0x05]) + (1).to_bytes(4, "big")
+    sig_bytes = priv_key.sign(auth_data_bytes + hashlib.sha256(client_data_bytes).digest(), ec.ECDSA(hashes.SHA256()))
+
+    bio_res = client.post(
+        "/api/auth/webauthn/verify",
+        json={
+            "mobileToken": known_mobile_tok,
+            "credentialId": cred_id,
+            "clientDataJSON": bytes_to_base64url(client_data_bytes),
+            "authenticatorData": bytes_to_base64url(auth_data_bytes),
+            "signature": bytes_to_base64url(sig_bytes),
+        },
+    )
+    assert bio_res.status_code == 200
+
+    # 4. Finalize session via real endpoint
+    comp_res = client.post("/api/auth/complete", json={"transactionId": tx_id})
+    assert comp_res.status_code == 200
+    real_session_token = comp_res.json()["sessionToken"]
+    assert real_session_token
+
+    # 5. Clear in-memory caches to simulate multi-worker/restart persistence check
+    with auth_engine._lock:
+        auth_engine._TRANSACTIONS.clear()
+        auth_engine._ACTIVE_SESSIONS.clear()
+
+    # Submit genuine Cyclops sessionToken to Gmail status endpoint
+    gmail_res = client.get("/api/integrations/gmail/status", headers=_auth_headers(real_session_token))
+    assert gmail_res.status_code == 200
+    assert gmail_res.json()["status"] == "not_connected"
+
+    # 6. Logout revokes session persistently (even if in-memory cache is cleared afterwards)
+    logout_res = client.post("/api/auth/logout", headers=_auth_headers(real_session_token))
+    assert logout_res.status_code == 200
+    with auth_engine._lock:
+        auth_engine._ACTIVE_SESSIONS.clear()
+
+    after_logout = client.get("/api/integrations/gmail/status", headers=_auth_headers(real_session_token))
+    assert after_logout.status_code == 401
+
+
+def test_real_push_login_auth_engine_session_accesses_gmail(monkeypatch):
+    """
+    Regression Test:
+    Obtains a genuine Cyclops sessionToken via the Push-To-Approve passkey workflow
+    (with SUPABASE_JWT_SECRET unset AND set) and verifies Gmail integration accepts it
+    cleanly while enforcing expiration, revocation, and DB unavailability distinction.
+    """
+    import json as _json
+    import cbor2
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes
+    from webauthn.helpers import bytes_to_base64url
+    from app.webauthn import WEBAUTHN_RP_ID, WEBAUTHN_ORIGIN
+    from app import push_auth_engine
+
+    monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
+    # Clear rate limits at entry/exit so this test does not exhaust shared TestClient IP quota
+    with push_auth_engine._engine_lock:
+        push_auth_engine._RATE_LIMITS.clear()
+    uid = str(uuid.uuid4())
+    phone = "+14155550177"
+    database.save_or_update_user_profile(
+        uid,
+        {"email": "push_gmail@cyclops.test", "phoneNumber": phone, "fullName": "Push Gmail User"},
+    )
+
+    # Enroll real EC P-256 passkey + push subscription
+    priv_key = ec.generate_private_key(ec.SECP256R1())
+    pub_nums = priv_key.public_key().public_numbers()
+    cose_key = {1: 2, 3: -7, -1: 1, -2: pub_nums.x.to_bytes(32, "big"), -3: pub_nums.y.to_bytes(32, "big")}
+    cred_id = bytes_to_base64url(b"push_gmail_cred_" + secrets.token_bytes(6))
+    dev_id = f"dev_{secrets.token_hex(6)}"
+    database.save_verified_passkey_device(
+        user_id=uid,
+        device_id=dev_id,
+        credential_id=cred_id,
+        public_key=bytes_to_base64url(cbor2.dumps(cose_key)),
+        sign_count=1,
+        device_name="Pixel 9",
+        platform="Android",
+    )
+    database.save_push_subscription(
+        {
+            "user_id": uid,
+            "endpoint": f"https://fcm.googleapis.com/fcm/send/push_gmail_{secrets.token_hex(4)}",
+            "p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QT9AcDnVwTJaWwBaMO_Sc64v6bEtR32j5W6K1g7k1_7M6-8w",
+            "auth": "tBHItJI5svbpez7KI4CCXg",
+            "device_id": dev_id,
+        }
+    )
+
+    # 1. Start Push Login -> Approve -> Verify Passkey -> Complete
+    start_res = client.post("/api/auth/push-login/start", json={"phoneNumber": phone})
+    assert start_res.status_code == 200
+    ptx_id = start_res.json()["transactionId"]
+    mob_tok = start_res.json()["mobileApprovalUrl"].split("tok=")[1]
+
+    app_res = client.post("/api/auth/push-login/approve", json={"transactionId": ptx_id, "token": mob_tok})
+    assert app_res.status_code == 200
+    challenge = app_res.json()["webauthnOptions"]["challenge"]
+
+    client_data = _json.dumps(
+        {"type": "webauthn.get", "challenge": challenge, "origin": WEBAUTHN_ORIGIN}
+    ).encode("utf-8")
+    rp_hash = hashlib.sha256(WEBAUTHN_RP_ID.encode("utf-8")).digest()
+    auth_data = rp_hash + bytes([0x05]) + (5).to_bytes(4, "big")
+    sig = priv_key.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+
+    ver_res = client.post(
+        "/api/auth/push-login/verify-passkey",
+        json={
+            "transactionId": ptx_id,
+            "token": mob_tok,
+            "credentialId": cred_id,
+            "clientDataJSON": bytes_to_base64url(client_data),
+            "authenticatorData": bytes_to_base64url(auth_data),
+            "signature": bytes_to_base64url(sig),
+        },
+    )
+    assert ver_res.status_code == 200
+
+    comp_res = client.post("/api/auth/push-login/complete", json={"transactionId": ptx_id})
+    assert comp_res.status_code == 200
+    push_session_token = comp_res.json()["sessionToken"]
+
+    # Real push login sessionToken accesses Gmail integration cleanly
+    gmail_res = client.get("/api/integrations/gmail/status", headers=_auth_headers(push_session_token))
+    assert gmail_res.status_code == 200
+    assert gmail_res.json()["status"] == "not_connected"
+
+    # Also test when SUPABASE_JWT_SECRET IS explicitly configured independently in environment
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", "prod-shared-jwt-secret-at-least-32-bytes!!")
+    start_res2 = client.post("/api/auth/push-login/start", json={"phoneNumber": phone})
+    ptx2 = start_res2.json()["transactionId"]
+    tok2 = start_res2.json()["mobileApprovalUrl"].split("tok=")[1]
+    ch2 = client.post("/api/auth/push-login/approve", json={"transactionId": ptx2, "token": tok2}).json()["webauthnOptions"]["challenge"]
+    cd2 = _json.dumps({"type": "webauthn.get", "challenge": ch2, "origin": WEBAUTHN_ORIGIN}).encode("utf-8")
+    ad2 = rp_hash + bytes([0x05]) + (6).to_bytes(4, "big")
+    sig2 = priv_key.sign(ad2 + hashlib.sha256(cd2).digest(), ec.ECDSA(hashes.SHA256()))
+    client.post(
+        "/api/auth/push-login/verify-passkey",
+        json={
+            "transactionId": ptx2,
+            "token": tok2,
+            "credentialId": cred_id,
+            "clientDataJSON": bytes_to_base64url(cd2),
+            "authenticatorData": bytes_to_base64url(ad2),
+            "signature": bytes_to_base64url(sig2),
+        },
+    )
+    push_session_token_prod = client.post("/api/auth/push-login/complete", json={"transactionId": ptx2}).json()["sessionToken"]
+    gmail_prod_res = client.get("/api/integrations/gmail/status", headers=_auth_headers(push_session_token_prod))
+    assert gmail_prod_res.status_code == 200
+
+    # A token signed with SUPABASE_JWT_SECRET (instead of CYCLOPS_SESSION_SIGNING_KEY) must still be rejected
+    forged_supabase_token = jwt.encode(
+        {
+            "sub": uid,
+            "email": "push_gmail@cyclops.test",
+            "aud": "authenticated",
+            "role": "authenticated",
+            "exp": int(time.time()) + 3600,
+        },
+        "prod-shared-jwt-secret-at-least-32-bytes!!",
+        algorithm="HS256",
+    )
+    assert client.get("/api/integrations/gmail/status", headers=_auth_headers(forged_supabase_token)).status_code == 401
+
+    # Database failure returns 503 Service Unavailable, NOT misleading 401 biometric error
+    with patch("app.database.load_transaction", side_effect=RuntimeError("database pool exhausted")):
+        db_err_res = client.get("/api/integrations/gmail/status", headers=_auth_headers(push_session_token_prod))
+    assert db_err_res.status_code == 503
+    assert "temporarily unavailable" in db_err_res.json()["detail"].lower()
+
+    with push_auth_engine._engine_lock:
+        push_auth_engine._RATE_LIMITS.clear()

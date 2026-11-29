@@ -838,27 +838,29 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                 Click the link in your email to satisfy Gate 1. Once confirmed, a single-use WhatsApp mobile challenge will automatically be issued to {maskPhoneNumber(phone)}.
               </p>
 
-              {/* Dev Helper to Simulate Gate 1 Callback */}
-              <div className="pt-2 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-left space-y-2">
-                <div className="flex items-center justify-between text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  <span className="flex items-center gap-1.5">
-                    <Clock className="h-3.5 w-3.5 text-zinc-500" />
-                    <span>Awaiting Email Link Click</span>
-                  </span>
-                  <span className="text-[10px] text-zinc-400">Tx: {activeTx.slice(0, 8)}...</span>
+              {/* Dev Helper to Simulate Gate 1 Callback (strictly disabled in production) */}
+              {process.env.NODE_ENV !== 'production' && (
+                <div className="pt-2 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-left space-y-2">
+                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    <span className="flex items-center gap-1.5">
+                      <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                      <span>Awaiting Email Link Click</span>
+                    </span>
+                    <span className="text-[10px] text-zinc-400">Tx: {activeTx.slice(0, 8)}...</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                    In development without SMTP delivery configured, you can confirm Gate 1 via an authenticated callback:
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleSimulateEmailGate}
+                    disabled={isLoading}
+                    className="w-full text-center py-1.5 px-3 rounded-md bg-zinc-900 text-white dark:bg-white dark:text-zinc-900 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {isLoading ? 'Verifying Gate 1...' : 'Confirm Email Gate & Trigger WhatsApp'}
+                  </button>
                 </div>
-                <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-                  In development without SMTP delivery configured, you can confirm Gate 1 directly:
-                </p>
-                <button
-                  type="button"
-                  onClick={handleSimulateEmailGate}
-                  disabled={isLoading}
-                  className="w-full text-center py-1.5 px-3 rounded-md bg-zinc-900 text-white dark:bg-white dark:text-zinc-900 text-xs font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {isLoading ? 'Verifying Gate 1...' : 'Confirm Email Gate & Trigger WhatsApp'}
-                </button>
-              </div>
+              )}
 
               <div className="pt-1">
                 <button

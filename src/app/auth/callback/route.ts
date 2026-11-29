@@ -26,17 +26,19 @@ export async function GET(request: Request) {
     const supabase = await createServerSupabaseClient();
 
     let verifiedUser: { id: string; email: string } | null = null;
+    let verifiedAccessToken: string | null = null;
 
     if (supabase && code) {
       const { data, error } = await supabase.auth.exchangeCodeForSession(code);
 
       if (error) {
         console.error('[auth/callback] Error exchanging auth code:', error.message);
-      } else if (data.session?.user) {
+      } else if (data.session?.user && data.session.access_token) {
         verifiedUser = {
           id: data.session.user.id,
           email: data.session.user.email || '',
         };
+        verifiedAccessToken = data.session.access_token;
         console.info('[auth/callback] Supabase PKCE code exchange succeeded');
       }
     }
@@ -49,27 +51,38 @@ export async function GET(request: Request) {
 
       if (error) {
         console.error('[auth/callback] Error verifying OTP:', error.message);
-      } else if (data.session?.user) {
+      } else if (data.session?.user && data.session.access_token) {
         verifiedUser = {
           id: data.session.user.id,
           email: data.session.user.email || '',
         };
+        verifiedAccessToken = data.session.access_token;
         console.info('[auth/callback] Supabase OTP verification succeeded');
       }
     }
 
     const transactionId = tx || requestUrl.searchParams.get('transaction_id');
 
+    if (!verifiedUser || !verifiedAccessToken) {
+      console.warn('[auth/callback] Email verification missing valid Supabase session, rejecting callback.');
+      return NextResponse.redirect(
+        new URL('/login?error=invalid_link', requestUrl.origin)
+      );
+    }
+
     if (transactionId) {
       let confirmRes: Response | null = null;
       try {
         confirmRes = await fetch(`${BACKEND_URL}/api/auth/confirm-email`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${verifiedAccessToken}`,
+          },
           body: JSON.stringify({
             transactionId,
-            email: verifiedUser?.email || '',
-            userId: verifiedUser?.id,
+            email: verifiedUser.email,
+            userId: verifiedUser.id,
           }),
         });
       } catch (fetchErr) {
@@ -84,17 +97,13 @@ export async function GET(request: Request) {
         waitingUrl.searchParams.set('next', sanitizedNext);
 
         return NextResponse.redirect(waitingUrl);
-      } else if (confirmRes) {
-        const errBody = await confirmRes.text().catch(() => '');
-        console.error('[auth/callback] Backend confirm-email returned error status:', confirmRes.status, errBody);
+      } else {
+        const errBody = confirmRes ? await confirmRes.text().catch(() => '') : '';
+        console.error('[auth/callback] Backend confirm-email failed:', confirmRes?.status, errBody);
+        return NextResponse.redirect(
+          new URL('/login?error=email_confirmation_failed', requestUrl.origin)
+        );
       }
-    }
-
-    if (!verifiedUser && !transactionId) {
-      console.warn('[auth/callback] Missing verifiedUser and transactionId, redirecting to invalid_link error.');
-      return NextResponse.redirect(
-        new URL('/login?error=invalid_link', requestUrl.origin)
-      );
     }
 
     const destination = new URL('/login', requestUrl.origin);

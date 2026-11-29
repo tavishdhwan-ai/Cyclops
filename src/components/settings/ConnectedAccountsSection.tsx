@@ -189,10 +189,24 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
       });
 
       if (res.status === 401) {
+        const err = await res.json().catch(() => ({}));
         setGmailStatus(null);
         setInlineError({
-          code: 'session_required',
-          message: 'Please complete two-channel biometric sign-in to manage Gmail connections.',
+          code: err.code || 'session_required',
+          message:
+            err.detail ||
+            err.message ||
+            'Please complete two-channel biometric sign-in to manage Gmail connections.',
+        });
+        return;
+      }
+
+      if (res.status === 403) {
+        const err = await res.json().catch(() => ({}));
+        setGmailStatus(null);
+        setInlineError({
+          code: err.code || 'forbidden',
+          message: err.detail || err.message || 'Access denied for this Gmail integration request.',
         });
         return;
       }
@@ -201,7 +215,10 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
         const err = await res.json().catch(() => ({}));
         setInlineError({
           code: err.code || 'temporary_unavailable',
-          message: err.message || err.detail || 'Could not load Gmail connection status.',
+          message:
+            res.status >= 500
+              ? err.detail || err.message || 'Gmail integration service is temporarily unavailable.'
+              : err.message || err.detail || 'Could not load Gmail connection status.',
         });
         return;
       }

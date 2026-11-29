@@ -1,23 +1,46 @@
 import io
 import time
+import uuid
 import pytest
 from fastapi.testclient import TestClient
+from app import auth, database
 from app.main import app
-import jwt
 
 client = TestClient(app)
 
 TEST_USER_ID = "usr_test_profile_123"
-SUPABASE_JWT_SECRET = "super-secret-jwt-token-with-at-least-32-bytes-long"
+
 
 def make_test_token(user_id=TEST_USER_ID, email="tester@example.com"):
-    payload = {
-        "sub": user_id,
-        "email": email,
-        "role": "authenticated",
-        "exp": int(time.time()) + 3600,
-    }
-    return jwt.encode(payload, SUPABASE_JWT_SECRET, algorithm="HS256")
+    tx_id = f"tx_prof_{uuid.uuid4().hex[:16]}"
+    now = time.time()
+    database.save_transaction(
+        {
+            "id": tx_id,
+            "transactionId": tx_id,
+            "userId": user_id,
+            "email": email,
+            "phoneNumber": "+14155550101",
+            "emailVerified": True,
+            "mobileVerified": True,
+            "biometricVerified": True,
+            "biometricStatus": "verified",
+            "state": "AUTHENTICATED",
+            "expiresAt": now + 3600,
+            "lastActiveAt": now,
+            "isRevoked": False,
+            "createdAt": now,
+        }
+    )
+    return auth.issue_cyclops_session_jwt(
+        user_id=user_id,
+        session_id=tx_id,
+        transaction_id=tx_id,
+        email=email,
+        phone_number="+14155550101",
+        security_tier=2,
+        ttl_seconds=3600,
+    )
 
 
 def test_username_check_available_and_invalid():

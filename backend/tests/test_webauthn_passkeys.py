@@ -25,6 +25,7 @@ import cbor2
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import hashes
 from fastapi.testclient import TestClient
+import jwt as _pyjwt
 
 from app.main import app
 from app.webauthn import (
@@ -326,7 +327,7 @@ def test_database_persistence_and_sign_counter_update():
     assert updated_device["signCount"] == 42
 
 
-def test_end_to_end_registration_then_authentication_flow():
+def test_end_to_end_registration_then_authentication_flow(monkeypatch):
     """
     Requirement 12: End-to-end integration:
     - User 1 starts auth: mobile-challenge detects NO passkey -> mode: 'register'
@@ -335,22 +336,38 @@ def test_end_to_end_registration_then_authentication_flow():
     - User 1 starts a second auth: mobile-challenge detects registered passkey -> mode: 'authenticate'
     - Submits assertion to /api/auth/webauthn/verify -> completes Gate 2
     """
+    supa_secret = "test-supabase-webauthn-secret-32-bytes-minimum!"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", supa_secret)
     email = f"alice_{secrets.token_hex(4)}@sentinel.ai"
     phone = "+14155558888"
+    expected_user_id = f"usr_{secrets.token_hex(8)}"
+
+    def _supa_headers(uid: str, em: str) -> dict:
+        tok = _pyjwt.encode(
+            {"sub": uid, "email": em, "aud": "authenticated", "role": "authenticated", "exp": int(time.time()) + 600},
+            supa_secret,
+            algorithm="HS256",
+        )
+        return {"Authorization": f"Bearer {tok}"}
 
     # 1. Start Auth Transaction 1
     r_start = client.post("/api/auth/start", json={"email": email, "phoneNumber": phone})
     assert r_start.status_code == 200
     tx1_id = r_start.json()["transactionId"]
 
-    # 2. Confirm Email Gate 1
-    r_email = client.post("/api/auth/confirm-email", json={"transactionId": tx1_id, "email": email})
+    # 2. Confirm Email Gate 1 with verified Supabase JWT
+    r_email = client.post(
+        "/api/auth/confirm-email",
+        json={"transactionId": tx1_id, "email": email},
+        headers=_supa_headers(expected_user_id, email),
+    )
     assert r_email.status_code == 200
 
     # Grab challenge token
     tx1 = _TRANSACTIONS[tx1_id]
     mobile_token_1 = tx1["rawMobileToken"]
     user_id = tx1["userId"]
+    assert user_id == expected_user_id
 
     # 3. Mobile checks challenge: Must be in 'register' mode because no passkey registered yet
     iphone_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -397,8 +414,12 @@ def test_end_to_end_registration_then_authentication_flow():
     assert r_start2.status_code == 200
     tx2_id = r_start2.json()["transactionId"]
 
-    # Ensure transaction 2 uses the same user_id for the email
-    r_email2 = client.post("/api/auth/confirm-email", json={"transactionId": tx2_id, "email": email, "userId": user_id})
+    # Confirm Gate 1 with the SAME verified Supabase user_id
+    r_email2 = client.post(
+        "/api/auth/confirm-email",
+        json={"transactionId": tx2_id, "email": email, "userId": user_id},
+        headers=_supa_headers(user_id, email),
+    )
     assert r_email2.status_code == 200
 
     tx2 = _TRANSACTIONS[tx2_id]
@@ -449,3 +470,135 @@ def test_end_to_end_registration_then_authentication_flow():
     r_complete2 = client.post("/api/auth/complete", json={"transactionId": tx2_id})
     assert r_complete2.status_code == 200
     assert "sessionToken" in r_complete2.json()
+
+
+def test_passkey_enrollment_protection_for_existing_passkey_users(monkeypatch):
+    """
+    Security Property 2:
+    - First-time registration (0 passkeys) succeeds with Gate-1 email mobileToken.
+    - Existing user WITH an active passkey CANNOT enroll a new passkey using email verification alone (403).
+    - Stale session (iat > 600s) and cross-user session/passkey assertions are rejected (403).
+    - Additional passkey enrollment SUCCEEDS only when authorized by an existing verified passkey
+      assertion OR a freshly authenticated two-channel session (iat <= 600s).
+    """
+    from app import auth as app_auth
+
+    supa_secret = "test-supabase-passkey-enroll-guard-secret-32-bytes!"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", supa_secret)
+    email = f"enroll_guard_{secrets.token_hex(4)}@sentinel.ai"
+    phone = "+14155556666"
+    user_id = f"usr_enroll_{secrets.token_hex(8)}"
+
+    def _supa_hdr(uid: str, em: str) -> dict:
+        tok = _pyjwt.encode(
+            {"sub": uid, "email": em, "aud": "authenticated", "role": "authenticated", "exp": int(time.time()) + 600},
+            supa_secret,
+            algorithm="HS256",
+        )
+        return {"Authorization": f"Bearer {tok}"}
+
+    def _start_and_confirm_email() -> tuple[str, str, str]:
+        tx_id = client.post("/api/auth/start", json={"email": email, "phoneNumber": phone}).json()["transactionId"]
+        assert client.post(
+            "/api/auth/confirm-email",
+            json={"transactionId": tx_id, "email": email},
+            headers=_supa_hdr(user_id, email),
+        ).status_code == 200
+        tx = _TRANSACTIONS[tx_id]
+        return tx_id, tx["rawMobileToken"], tx["webauthnChallenge"]
+
+    # Step 1: First-time enrollment succeeds cleanly with email verification only (0 passkeys)
+    tx1_id, mob1, ch1 = _start_and_confirm_email()
+    pk1, cred1_id, cred1_att = _generate_test_key_and_attestation(challenge=ch1)
+    assert client.post("/api/auth/webauthn/register", json={
+        "mobileToken": mob1,
+        "credential": cred1_att,
+        "deviceName": "Primary Passkey",
+        "platform": "iOS",
+    }).status_code == 200
+    assert len(get_active_passkeys_for_user(user_id)) == 1
+    fresh_session_token = client.post("/api/auth/complete", json={"transactionId": tx1_id}).json()["sessionToken"]
+
+    # Step 2: Existing user triggers a new email verification -> attempts email-only passkey enrollment -> BLOCKED (403)
+    tx2_id, mob2, ch2 = _start_and_confirm_email()
+    iphone_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148"
+    chal_info = client.get(f"/api/auth/mobile-challenge?t={mob2}", headers={"User-Agent": iphone_ua}).json()
+    assert chal_info["mode"] == "authenticate"
+    assert chal_info["registrationOptions"] is None
+
+    pk2, _, cred2_att = _generate_test_key_and_attestation(challenge=ch2)
+    blocked_email_only = client.post("/api/auth/webauthn/register", json={
+        "mobileToken": mob2,
+        "credential": cred2_att,
+        "deviceName": "Attacker Phone",
+        "platform": "Android",
+    })
+    assert blocked_email_only.status_code == 403
+    assert len(get_active_passkeys_for_user(user_id)) == 1
+
+    # Step 3: Stale two-channel session (> 600s old) MUST fail reauthentication check (403)
+    stale_sess_token = _pyjwt.encode(
+        {
+            **app_auth.decode_cyclops_two_channel_token(fresh_session_token),
+            "iat": int(time.time()) - 900,
+            "exp": int(time.time()) + 3600,
+        },
+        app_auth.get_cyclops_signing_key(),
+        algorithm="HS256",
+    )
+    stale_res = client.post(
+        "/api/auth/webauthn/register",
+        json={"mobileToken": mob2, "credential": cred2_att},
+        headers={"Authorization": f"Bearer {stale_sess_token}"},
+    )
+    assert stale_res.status_code == 403
+    assert "reauthentication" in stale_res.json()["detail"].lower()
+
+    # Step 4: Another user's passkey in existingPasskeyAssertion MUST be rejected (403)
+    other_uid = f"usr_other_{secrets.token_hex(6)}"
+    other_pk, other_cred, _ = _generate_test_key_and_attestation(challenge="other")
+    import cbor2 as _cbor2
+    opn = other_pk.public_key().public_numbers()
+    save_verified_passkey_device(
+        user_id=other_uid,
+        device_id=f"dev_other_{secrets.token_hex(4)}",
+        credential_id=bytes_to_base64url(other_cred),
+        public_key=bytes_to_base64url(_cbor2.dumps({1: 2, 3: -7, -1: 1, -2: opn.x.to_bytes(32, "big"), -3: opn.y.to_bytes(32, "big")})),
+        sign_count=0,
+    )
+    bad_existing_assertion = _generate_test_assertion(other_pk, other_cred, challenge=ch2, sign_count=1)
+    assert client.post("/api/auth/webauthn/register", json={
+        "mobileToken": mob2,
+        "credential": cred2_att,
+        "existingPasskeyAssertion": bad_existing_assertion,
+    }).status_code == 403
+    assert len(get_active_passkeys_for_user(user_id)) == 1
+
+    # Step 5: Valid existingPasskeyAssertion from Passkey #1 ALLOWS enrolling Passkey #2
+    good_existing_assertion = _generate_test_assertion(pk1, cred1_id, challenge=ch2, sign_count=1)
+    ok_via_passkey = client.post("/api/auth/webauthn/register", json={
+        "mobileToken": mob2,
+        "credential": cred2_att,
+        "deviceName": "Secondary Phone via Passkey",
+        "platform": "iOS",
+        "existingPasskeyAssertion": good_existing_assertion,
+    })
+    assert ok_via_passkey.status_code == 200
+    assert len(get_active_passkeys_for_user(user_id)) == 2
+    assert get_device_by_credential_id(bytes_to_base64url(cred1_id))["signCount"] == 1
+
+    # Step 6: Freshly authenticated two-channel session ALLOWS enrolling Passkey #3
+    tx3_id, mob3, ch3 = _start_and_confirm_email()
+    _, _, cred3_att = _generate_test_key_and_attestation(challenge=ch3)
+    ok_via_reauth = client.post(
+        "/api/auth/webauthn/register",
+        json={
+            "mobileToken": mob3,
+            "credential": cred3_att,
+            "deviceName": "Backup Yubi/Phone",
+            "platform": "Android",
+        },
+        headers={"Authorization": f"Bearer {fresh_session_token}"},
+    )
+    assert ok_via_reauth.status_code == 200
+    assert len(get_active_passkeys_for_user(user_id)) == 3

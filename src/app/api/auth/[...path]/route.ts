@@ -20,9 +20,9 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
     }
   });
 
-  // If path is logout and sentinel_session cookie is present without explicit Authorization, pass it
+  // If path is logout and sentinel_session cookie is present, forward it authoritatively
   const sessionCookie = request.cookies.get('sentinel_session')?.value;
-  if (path === 'logout' && sessionCookie && !headers.has('authorization')) {
+  if (path === 'logout' && sessionCookie) {
     headers.set('Authorization', `Bearer ${sessionCookie}`);
   }
 
