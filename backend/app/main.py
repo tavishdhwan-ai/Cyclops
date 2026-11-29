@@ -154,6 +154,7 @@ async def scan_document_json(payload: DocumentScanPayload):
 from fastapi import Depends
 from app.auth import (
     UserContext,
+    TwoChannelSessionContext,
     UserProfileUpdate,
     AccountDeleteRequest,
     get_current_user,
@@ -603,6 +604,36 @@ async def auth_webauthn_verify_endpoint(
         return result
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@app.get("/api/auth/session", tags=["Sentinel Auth"])
+async def auth_session_status_endpoint(
+    session_ctx: TwoChannelSessionContext = Depends(get_verified_two_channel_session),
+):
+    """
+    Authoritative server-side verification endpoint for the current Cyclops two-channel session.
+    Validates JWT cryptographic signature, claims, expiry, and PostgreSQL/SQLite non-revocation.
+    """
+    prof = get_user_profile(session_ctx.user_id)
+    email = session_ctx.email or prof.get("email") or ""
+    display_name = prof.get("displayName") or prof.get("fullName") or (email.split("@")[0] if email else "Cyclops User")
+    return {
+        "authenticated": True,
+        "sessionId": session_ctx.session_id,
+        "transactionId": session_ctx.transaction_id,
+        "user": {
+            "id": session_ctx.user_id,
+            "email": email,
+            "phoneNumber": prof.get("phoneNumber") or "",
+            "displayName": display_name,
+            "fullName": prof.get("fullName") or "",
+            "username": prof.get("username") or "",
+            "avatarUrl": prof.get("profilePictureUrl") or None,
+            "securityTier": 2,
+            "onboardingCompleted": bool(prof.get("onboardingCompleted", False)),
+        },
+        "profile": prof,
+    }
 
 
 @app.post("/api/auth/complete", tags=["Sentinel Auth"])

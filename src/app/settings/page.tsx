@@ -104,7 +104,7 @@ function SettingsPageContent() {
   const searchParams = useSearchParams();
   const { settings, updateSettings, showToast } = useDemoContext();
   const { theme, setTheme } = useTheme();
-  const { user, profile, updateProfile, signOut, deleteAccount, sessionToken, isSigningOut } = useAuth();
+  const { user, profile, isLoading: isAuthLoading, sessionStatus, updateProfile, signOut, deleteAccount, sessionToken, isSigningOut } = useAuth();
 
   const tabParam = searchParams.get('tab');
   const gmailStatusParam = searchParams.get('gmail_status');
@@ -145,7 +145,7 @@ function SettingsPageContent() {
   const [preferredLanguage, setPreferredLanguage] = useState(profile.preferredLanguage || 'en');
   const [timeZone, setTimeZone] = useState(
     profile.timeZone ||
-      (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC')
+    (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC')
   );
 
   // Username validation state
@@ -268,10 +268,10 @@ function SettingsPageContent() {
 
     try {
       const [passkeysRes, devicesRes, sessionsRes, prefsRes] = await Promise.all([
-        fetch('/api/security/passkeys', { headers }).then((r) => (r.ok ? r.json() : { passkeys: [] })),
-        fetch('/api/security/devices', { headers }).then((r) => (r.ok ? r.json() : { devices: [] })),
-        fetch('/api/security/sessions', { headers }).then((r) => (r.ok ? r.json() : { sessions: [] })),
-        fetch('/api/security/preferences', { headers }).then((r) => (r.ok ? r.json() : { preferences: null })),
+        fetch('/api/security/passkeys', { headers, credentials: 'include' }).then((r) => (r.ok ? r.json() : { passkeys: [] })),
+        fetch('/api/security/devices', { headers, credentials: 'include' }).then((r) => (r.ok ? r.json() : { devices: [] })),
+        fetch('/api/security/sessions', { headers, credentials: 'include' }).then((r) => (r.ok ? r.json() : { sessions: [] })),
+        fetch('/api/security/preferences', { headers, credentials: 'include' }).then((r) => (r.ok ? r.json() : { preferences: null })),
       ]);
 
       setPasskeys(passkeysRes.passkeys || []);
@@ -296,7 +296,7 @@ function SettingsPageContent() {
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
     try {
-      const res = await fetch('/api/security/activity?limit=50', { headers });
+      const res = await fetch('/api/security/activity?limit=50', { headers, credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         setActivityEvents(data.activity || []);
@@ -566,7 +566,9 @@ function SettingsPageContent() {
           </p>
         </div>
 
-        {user ? (
+        {isAuthLoading && !user ? (
+          <div className="h-8 w-36 rounded-lg bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
+        ) : user ? (
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-800/60">
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -618,11 +620,10 @@ function SettingsPageContent() {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id as typeof activeTab)}
-              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${
-                isActive
-                  ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
-                  : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
-              }`}
+              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${isActive
+                ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
+                : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                }`}
             >
               <Icon className="h-4 w-4" />
               <span>{tab.label}</span>
@@ -760,13 +761,12 @@ function SettingsPageContent() {
                     onChange={(e) => setUsername(e.target.value.toLowerCase())}
                     placeholder="e.g. alex_vance"
                     maxLength={30}
-                    className={`block w-full rounded-lg border pl-8 pr-8 py-2 text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-hidden ${
-                      usernameError
-                        ? 'border-red-400'
-                        : usernameAvailable === true
+                    className={`block w-full rounded-lg border pl-8 pr-8 py-2 text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-hidden ${usernameError
+                      ? 'border-red-400'
+                      : usernameAvailable === true
                         ? 'border-emerald-500'
                         : 'border-zinc-300 dark:border-zinc-700'
-                    } bg-white dark:bg-zinc-950`}
+                      } bg-white dark:bg-zinc-950`}
                   />
                   <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2.5">
                     {usernameAvailable === true && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
@@ -1221,11 +1221,10 @@ function SettingsPageContent() {
                       </td>
                       <td className="py-2.5">
                         <span
-                          className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                            evt.status === 'SUCCESS'
-                              ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
-                              : 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-400'
-                          }`}
+                          className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold ${evt.status === 'SUCCESS'
+                            ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-400'
+                            }`}
                         >
                           {evt.status}
                         </span>

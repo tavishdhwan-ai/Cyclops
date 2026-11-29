@@ -4,7 +4,8 @@ import type { EmailOtpType } from '@supabase/supabase-js';
 import { createServerSupabaseClient } from '../../../lib/supabase/server';
 import { sanitizeRedirectPath } from '../../../lib/authUtils';
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
+const BACKEND_URL =
+  process.env.SENTINEL_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
 
 export async function GET(request: Request) {
   const requestUrl = new URL(request.url);

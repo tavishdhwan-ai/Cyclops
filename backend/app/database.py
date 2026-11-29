@@ -405,6 +405,7 @@ def consume_authenticated_transaction_for_finalization(
                 UPDATE auth_sessions
                 SET biometric_status = 'session_finalized',
                     last_active_at = ?,
+                    expires_at = ?,
                     user_agent = COALESCE(?, user_agent),
                     ip_address = COALESCE(?, ip_address)
                 WHERE transaction_id = ?
@@ -416,7 +417,7 @@ def consume_authenticated_transaction_for_finalization(
                   AND expires_at >= ?
                   AND COALESCE(biometric_status, '') <> 'session_finalized'
                 """,
-                (now, user_agent, ip_address, tx_id, now),
+                (now, now + 86400 * 7, user_agent, ip_address, tx_id, now),
             )
             if cur.rowcount != 1:
                 return None

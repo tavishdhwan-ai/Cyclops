@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
+const BACKEND_URL =
+  process.env.SENTINEL_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
 
 async function forwardUserRequest(request: NextRequest, pathParts: string[]) {
   const path = pathParts.join('/');
@@ -42,6 +43,7 @@ async function forwardUserRequest(request: NextRequest, pathParts: string[]) {
       headers,
       body,
       cache: 'no-store',
+      signal: AbortSignal.timeout(25000),
     });
 
     const responseData = await backendRes.text();
@@ -49,6 +51,7 @@ async function forwardUserRequest(request: NextRequest, pathParts: string[]) {
       status: backendRes.status,
       headers: {
         'Content-Type': backendRes.headers.get('content-type') || 'application/json',
+        'Cache-Control': 'no-store',
       },
     });
   } catch (err: unknown) {

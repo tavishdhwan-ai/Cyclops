@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, Suspense, useCallback } from 'react';
+import React, { useState, useEffect, Suspense, useCallback, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
 import { validateEmail, sanitizeRedirectPath } from '../../lib/authUtils';
@@ -40,7 +40,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
       ? 'signup'
       : 'signin');
 
-  const { user, sessionToken, startSentinelAuth, completeSession } = useAuth();
+  const { user, sessionStatus, startSentinelAuth, completeSession } = useAuth();
 
   // Mode: Sign In vs Sign Up
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>(initialMode);
@@ -158,30 +158,36 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
     }
   };
 
+  const completingRef = useRef<boolean>(false);
+
   // Push-To-Approve Status Polling Loop
   useEffect(() => {
     if (flowStep !== 'push_waiting' || !pushTx) return;
 
     let active = true;
     const pollPushStatus = async () => {
+      if (completingRef.current) return;
       try {
         const res = await fetch(`/api/auth/push-login/status/${encodeURIComponent(pushTx)}`);
         if (!res.ok) return;
         const data = await res.json();
-        if (!active) return;
+        if (!active || completingRef.current) return;
 
         setPushState(data.state);
 
         if (data.authenticated || data.state === 'AUTHENTICATED') {
+          completingRef.current = true;
           setFlowStep('completing');
           const sessionRes = await completeSession(pushTx, true);
           if (sessionRes.success) {
+            router.refresh();
             if (sessionRes.onboardingCompleted === false) {
-              router.push('/onboarding');
+              router.replace('/onboarding');
             } else {
-              router.push(nextDestination);
+              router.replace(nextDestination);
             }
           } else {
+            completingRef.current = false;
             setGeneralError(sessionRes.error || 'Failed to complete push login session.');
             setFlowStep('input');
           }
@@ -278,7 +284,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
   useEffect(() => {
     // Never interrupt an active verification flow (mobile waiting, push waiting, email sent, completing)
     if (
-      urlStep === 'mobile_waiting' ||
+      (urlStep === 'mobile_waiting' && Boolean(urlTx)) ||
       flowStep === 'mobile_waiting' ||
       flowStep === 'push_waiting' ||
       flowStep === 'completing' ||
@@ -287,15 +293,16 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
       return;
     }
 
-    // Only redirect if the user has an authoritative Sentinel AI session token, NOT just an initial Supabase cookie
-    if (user && sessionToken) {
+    // Only redirect if the user has a backend-verified Sentinel AI session
+    if (user && sessionStatus === 'authenticated') {
+      router.refresh();
       if (user.onboardingCompleted === false) {
-        router.push('/onboarding');
+        router.replace('/onboarding');
       } else {
-        router.push(nextDestination);
+        router.replace(nextDestination);
       }
     }
-  }, [user, sessionToken, flowStep, urlStep, router, nextDestination]);
+  }, [user, sessionStatus, flowStep, urlStep, urlTx, router, nextDestination]);
 
   // Handle Initial Form Submission
   const handleSubmit = async (e: React.FormEvent) => {
@@ -431,15 +438,19 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
 
       // When mobile biometric verification passes, finalize session authoritatively
       if (data.biometricVerified || data.state === 'AUTHENTICATED') {
+        if (completingRef.current) return;
+        completingRef.current = true;
         setFlowStep('completing');
         const sessionRes = await completeSession(activeTx);
         if (sessionRes.success) {
+          router.refresh();
           if (sessionRes.onboardingCompleted === false) {
-            router.push('/onboarding');
+            router.replace('/onboarding');
           } else {
-            router.push(nextDestination);
+            router.replace(nextDestination);
           }
         } else {
+          completingRef.current = false;
           setGeneralError(sessionRes.error || 'Could not finalize session authorization.');
         }
       }

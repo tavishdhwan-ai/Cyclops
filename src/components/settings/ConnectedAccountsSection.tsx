@@ -142,7 +142,7 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
   callbackStatus,
   onClearCallbackParams,
 }) => {
-  const { user, sessionToken } = useAuth();
+  const { user, isLoading: isAuthLoading, sessionToken } = useAuth();
   const { showToast } = useDemoContext();
 
   const [gmailStatus, setGmailStatus] = useState<GmailConnectionStatus | null>(null);
@@ -176,6 +176,9 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
   );
 
   const fetchStatus = useCallback(async () => {
+    if (isAuthLoading) {
+      return;
+    }
     if (!user) {
       setIsLoading(false);
       return;
@@ -185,6 +188,7 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
       const res = await fetch('/api/integrations/gmail/status', {
         method: 'GET',
         headers: buildHeaders(false),
+        credentials: 'include',
         cache: 'no-store',
       });
 
@@ -234,7 +238,7 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
     } finally {
       setIsLoading(false);
     }
-  }, [user, buildHeaders]);
+  }, [user, isAuthLoading, buildHeaders]);
 
   useEffect(() => {
     fetchStatus();

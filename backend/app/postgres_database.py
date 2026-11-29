@@ -249,6 +249,7 @@ def consume_authenticated_transaction_for_finalization(
     UPDATE public.auth_sessions
     SET biometric_status = 'session_finalized',
         last_active_at = NOW(),
+        expires_at = NOW() + INTERVAL '7 days',
         user_agent = COALESCE(%s, public.auth_sessions.user_agent),
         ip_address = COALESCE(%s, public.auth_sessions.ip_address)
     WHERE transaction_id = %s

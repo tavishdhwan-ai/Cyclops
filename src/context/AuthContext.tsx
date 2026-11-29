@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient, isSupabaseConfigured } from '../lib/supabase/client';
 import { validateEmail, formatAuthError } from '../lib/authUtils';
@@ -34,13 +34,17 @@ export interface AuthUser {
   onboardingCompleted?: boolean;
 }
 
+export type SessionStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'unavailable';
+
 interface AuthContextType {
   user: AuthUser | null;
   profile: UserProfile;
   isLoading: boolean;
+  sessionStatus: SessionStatus;
   isConfigured: boolean;
   isSigningOut: boolean;
   sessionToken: string | null;
+  restoreSession: () => Promise<void>;
   startSentinelAuth: (
     email: string,
     phoneNumber: string
@@ -113,66 +117,100 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return defaultProfile;
   });
 
-  const [isLoading, setIsLoading] = useState<boolean>(() => configured);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [sessionStatus, setSessionStatus] = useState<SessionStatus>('loading');
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
+  const completingPromiseRef = useRef<Promise<{ success: boolean; user?: AuthUser; onboardingCompleted?: boolean; error?: string }> | null>(null);
 
-  // Restore authenticated session on mount
-  useEffect(() => {
-    const supabase = createClient();
+  const clearLocalSessionState = useCallback(() => {
+    try {
+      localStorage.removeItem(LOCAL_STORAGE_USER_KEY);
+      localStorage.removeItem(LOCAL_STORAGE_PROFILE_KEY);
+      localStorage.removeItem(LOCAL_STORAGE_TOKEN_KEY);
+    } catch {}
+    setSessionToken(null);
+    setUser(null);
+    setProfile(defaultProfile);
+  }, []);
 
-    // 1. Check Supabase session if configured
-    if (supabase && configured) {
-      supabase.auth.getSession().then(({ data: { session } }) => {
-        if (session?.user) {
+  // Authoritatively validate and restore the two-channel Cyclops session from FastAPI via HttpOnly cookie.
+  // Never trusts Supabase Gate-1 browser state alone and never clears user state on 503/network outages.
+  const restoreSession = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/session', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(25000),
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.authenticated && data?.user) {
           const authUser: AuthUser = {
-            id: session.user.id,
-            email: session.user.email || '',
-            phoneNumber: session.user.phone,
-            displayName: session.user.user_metadata?.display_name || session.user.user_metadata?.full_name || '',
-            avatarUrl: session.user.user_metadata?.avatar_url,
-            securityTier: 2,
+            id: data.user.id,
+            email: data.user.email || '',
+            phoneNumber: data.user.phoneNumber || '',
+            displayName: data.user.displayName || '',
+            fullName: data.user.fullName || '',
+            username: data.user.username || '',
+            avatarUrl: data.user.avatarUrl || undefined,
+            securityTier: data.user.securityTier || 2,
+            onboardingCompleted: Boolean(data.user.onboardingCompleted),
           };
           setUser(authUser);
           try {
             localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
           } catch {}
 
-          const savedProfile = session.user.user_metadata?.cyclops_profile;
-          if (savedProfile) {
-            setProfile(savedProfile);
+          if (data.profile) {
+            const fullProfile: UserProfile = {
+              displayName: data.profile.displayName || authUser.displayName || '',
+              fullName: data.profile.fullName || '',
+              username: data.profile.username || '',
+              country: data.profile.country || '',
+              profilePictureUrl: data.profile.profilePictureUrl || authUser.avatarUrl || '',
+              dateOfBirth: data.profile.dateOfBirth || '',
+              preferredLanguage: data.profile.preferredLanguage || 'en',
+              timeZone: data.profile.timeZone || 'UTC',
+              goal: data.profile.goal || '',
+              concerns: data.profile.concerns || [],
+              experience: data.profile.experience || '',
+              onboardingCompleted: Boolean(data.profile.onboardingCompleted ?? authUser.onboardingCompleted),
+              securityTier: 2,
+            };
+            setProfile(fullProfile);
+            try {
+              localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
+            } catch {}
           }
+          setSessionStatus('authenticated');
+          return;
         }
-        setIsLoading(false);
-      });
+      }
 
-      const {
-        data: { subscription },
-      } = supabase.auth.onAuthStateChange(async (_event, session) => {
-        if (session?.user) {
-          const authUser: AuthUser = {
-            id: session.user.id,
-            email: session.user.email || '',
-            phoneNumber: session.user.phone,
-            displayName: session.user.user_metadata?.display_name || session.user.user_metadata?.full_name || '',
-            avatarUrl: session.user.user_metadata?.avatar_url,
-            securityTier: 2,
-          };
-          setUser(authUser);
-          try {
-            localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
-          } catch {}
-        } else {
-          setUser(null);
-          setProfile(defaultProfile);
-        }
-        setIsLoading(false);
-      });
+      if (res.status === 401 || res.status === 403) {
+        clearLocalSessionState();
+        setSessionStatus('unauthenticated');
+        return;
+      }
 
-      return () => {
-        subscription.unsubscribe();
-      };
+      // Transient 5xx / 503 (e.g. Render cold start or temporary DB unavailability):
+      // Preserve existing user/profile state and HttpOnly cookie.
+      console.warn(`[Sentinel Auth] Session verification temporarily unavailable (HTTP ${res.status}); preserving local session state.`);
+      setSessionStatus('unavailable');
+    } catch (err) {
+      console.warn('[Sentinel Auth] Could not reach session endpoint; preserving local state:', err);
+      setSessionStatus('unavailable');
+    } finally {
+      setIsLoading(false);
     }
-  }, [configured]);
+  }, [clearLocalSessionState]);
+
+  useEffect(() => {
+    restoreSession();
+  }, [restoreSession]);
 
   // Step 1: Start Sentinel Two-Channel Authentication (Concurrent Backend + Supabase)
   const startSentinelAuth = useCallback(
@@ -304,93 +342,112 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       transactionId: string,
       isPush: boolean = false
     ): Promise<{ success: boolean; user?: AuthUser; onboardingCompleted?: boolean; error?: string }> => {
-      try {
-        const endpoint = isPush ? '/api/auth/push-login/complete' : '/api/auth/complete';
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transactionId }),
-        });
+      if (completingPromiseRef.current) {
+        return completingPromiseRef.current;
+      }
 
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          const errorMsg =
-            errData.detail ||
-            errData.message ||
-            errData.error ||
-            'Server-side session authorization failed.';
-          return {
-            success: false,
-            error: typeof errorMsg === 'string' ? errorMsg : 'Server-side session authorization failed.',
-          };
-        }
-
-        const data = await res.json();
-        const token = data.sessionToken;
-        if (token) {
-          setSessionToken(token);
-          try {
-            localStorage.setItem(LOCAL_STORAGE_TOKEN_KEY, token);
-          } catch {}
-        }
-
-        const onboardingCompleted = Boolean(
-          data.onboardingCompleted ?? data.user?.onboardingCompleted ?? false
-        );
-
-        const authUser: AuthUser = {
-          id: data.user.id,
-          email: data.user.email,
-          phoneNumber: data.user.phoneNumber,
-          displayName: data.user.displayName,
-          fullName: data.user.fullName,
-          username: data.user.username,
-          avatarUrl: data.user.avatarUrl,
-          securityTier: data.user.securityTier || 2,
-          onboardingCompleted,
-        };
-
-        setUser(authUser);
+      const promise = (async () => {
         try {
-          localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
-        } catch {}
+          const endpoint = isPush ? '/api/auth/push-login/complete' : '/api/auth/complete';
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ transactionId }),
+            cache: 'no-store',
+          });
 
-        // Fetch fresh profile from backend
-        try {
-          const profHeaders: Record<string, string> = {};
-          if (token) profHeaders['Authorization'] = `Bearer ${token}`;
-          const profRes = await fetch('/api/user/profile', { headers: profHeaders });
-          if (profRes.ok) {
-            const profData = await profRes.json();
-            const fullProfile: UserProfile = {
-              displayName: profData.displayName || authUser.displayName || '',
-              fullName: profData.fullName || '',
-              username: profData.username || '',
-              country: profData.country || '',
-              profilePictureUrl: profData.profilePictureUrl || authUser.avatarUrl || '',
-              dateOfBirth: profData.dateOfBirth || '',
-              preferredLanguage: profData.preferredLanguage || 'en',
-              timeZone: profData.timeZone || 'UTC',
-              goal: profData.goal || '',
-              concerns: profData.concerns || [],
-              experience: profData.experience || '',
-              onboardingCompleted: Boolean(profData.onboardingCompleted ?? onboardingCompleted),
-              securityTier: 2,
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            const errorMsg =
+              errData.detail ||
+              errData.message ||
+              errData.error ||
+              'Server-side session authorization failed.';
+            return {
+              success: false,
+              error: typeof errorMsg === 'string' ? errorMsg : 'Server-side session authorization failed.',
             };
-            setProfile(fullProfile);
+          }
+
+          const data = await res.json();
+          const token = data.sessionToken;
+          if (token) {
+            setSessionToken(token);
             try {
-              localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
+              localStorage.setItem(LOCAL_STORAGE_TOKEN_KEY, token);
             } catch {}
           }
-        } catch (e) {
-          console.warn('Could not load profile from backend:', e);
-        }
 
-        return { success: true, user: authUser, onboardingCompleted };
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Failed to finalize authenticated session.';
-        return { success: false, error: msg };
-      }
+          const onboardingCompleted = Boolean(
+            data.onboardingCompleted ?? data.user?.onboardingCompleted ?? false
+          );
+
+          const authUser: AuthUser = {
+            id: data.user.id,
+            email: data.user.email,
+            phoneNumber: data.user.phoneNumber,
+            displayName: data.user.displayName,
+            fullName: data.user.fullName,
+            username: data.user.username,
+            avatarUrl: data.user.avatarUrl,
+            securityTier: data.user.securityTier || 2,
+            onboardingCompleted,
+          };
+
+          setUser(authUser);
+          setSessionStatus('authenticated');
+          setIsLoading(false);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
+          } catch {}
+
+          // Fetch fresh profile from backend (non-fatal if transient delay occurs)
+          try {
+            const profHeaders: Record<string, string> = {};
+            if (token) profHeaders['Authorization'] = `Bearer ${token}`;
+            const profRes = await fetch('/api/user/profile', {
+              headers: profHeaders,
+              credentials: 'include',
+              cache: 'no-store',
+            });
+            if (profRes.ok) {
+              const profData = await profRes.json();
+              const fullProfile: UserProfile = {
+                displayName: profData.displayName || authUser.displayName || '',
+                fullName: profData.fullName || '',
+                username: profData.username || '',
+                country: profData.country || '',
+                profilePictureUrl: profData.profilePictureUrl || authUser.avatarUrl || '',
+                dateOfBirth: profData.dateOfBirth || '',
+                preferredLanguage: profData.preferredLanguage || 'en',
+                timeZone: profData.timeZone || 'UTC',
+                goal: profData.goal || '',
+                concerns: profData.concerns || [],
+                experience: profData.experience || '',
+                onboardingCompleted: Boolean(profData.onboardingCompleted ?? onboardingCompleted),
+                securityTier: 2,
+              };
+              setProfile(fullProfile);
+              try {
+                localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
+              } catch {}
+            }
+          } catch (e) {
+            console.warn('Could not load profile from backend:', e);
+          }
+
+          return { success: true, user: authUser, onboardingCompleted };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Failed to finalize authenticated session.';
+          return { success: false, error: msg };
+        } finally {
+          completingPromiseRef.current = null;
+        }
+      })();
+
+      completingPromiseRef.current = promise;
+      return promise;
     },
     []
   );
@@ -405,7 +462,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       }
-      const res = await fetch('/api/user/profile', { headers });
+      const res = await fetch('/api/user/profile', {
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (res.status === 401) {
+        clearLocalSessionState();
+        setSessionStatus('unauthenticated');
+        return;
+      }
       if (res.ok) {
         const profData = await res.json();
         const fullProfile: UserProfile = {
@@ -429,7 +495,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } catch {}
       }
     } catch {}
-  }, [sessionToken]);
+  }, [sessionToken, clearLocalSessionState]);
 
   // Update profile preferences
   const updateProfile = useCallback(
@@ -466,9 +532,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const res = await fetch('/api/user/profile', {
           method: 'POST',
           headers,
+          credentials: 'include',
           body: JSON.stringify({ userId: user?.id, ...updated }),
         });
         if (!res.ok) {
+          if (res.status === 401) {
+            clearLocalSessionState();
+            setSessionStatus('unauthenticated');
+          }
           const errData = await res.json().catch(() => ({}));
           const errMsg = errData.detail || errData.message || 'Failed to save profile changes.';
           return { success: false, error: errMsg };
@@ -559,9 +630,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch {}
 
       // 4. Reset in-memory state
-      setSessionToken(null);
-      setUser(null);
-      setProfile(defaultProfile);
+      clearLocalSessionState();
+      setSessionStatus('unauthenticated');
       setIsSigningOut(false);
 
       const duration = performance.now() - startTime;
@@ -602,9 +672,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         profile,
         isLoading,
+        sessionStatus,
         isConfigured: configured,
         isSigningOut,
         sessionToken,
+        restoreSession,
         startSentinelAuth,
         confirmEmailGate,
         completeSession,

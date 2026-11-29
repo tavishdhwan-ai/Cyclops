@@ -425,3 +425,67 @@ def test_forged_logout_cannot_revoke_victim_session():
     assert ok_logout.status_code == 200
     assert ok_logout.json()["revoked"] is True
     assert client.get("/api/user/profile", headers={"Authorization": f"Bearer {victim_token}"}).status_code == 401
+
+
+def test_auth_session_endpoint_and_diagnostic_reasons(monkeypatch):
+    """Verify GET /api/auth/session validates sessions and sets sanitized X-Cyclops-Auth-Reason diagnostics."""
+    # Missing token
+    missing_res = client.get("/api/auth/session")
+    assert missing_res.status_code == 401
+    assert missing_res.headers.get("x-cyclops-auth-reason") == "missing_session_token"
+
+    # Valid session returns 200 with user/profile payload
+    valid_token = make_jwt("sess-endpoint-usr", "sessuser@example.com")
+    ok_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {valid_token}"})
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["authenticated"] is True
+    assert body["user"]["id"] == "sess-endpoint-usr"
+    assert body["user"]["securityTier"] == 2
+
+    # Expired session
+    expired_token = make_jwt("sess-exp-usr", "expuser@example.com", expired=True)
+    exp_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {expired_token}"})
+    assert exp_res.status_code == 401
+    assert exp_res.headers.get("x-cyclops-auth-reason") == "expired_session"
+
+    # Invalid signature
+    wrong_sig = jwt.encode(
+        {
+            "iss": auth.CYCLOPS_JWT_ISSUER,
+            "aud": auth.CYCLOPS_JWT_AUDIENCE,
+            "purpose": auth.CYCLOPS_JWT_PURPOSE,
+            "sub": "sess-endpoint-usr",
+            "jti": "s1",
+            "session_id": "s1",
+            "transaction_id": "tx1",
+            "security_tier": 2,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 300,
+        },
+        "completely-wrong-signing-key-32-bytes-long!",
+        algorithm="HS256",
+    )
+    sig_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {wrong_sig}"})
+    assert sig_res.status_code == 401
+    assert sig_res.headers.get("x-cyclops-auth-reason") == "invalid_jwt_signature"
+
+    # Revoked session
+    claims = auth.decode_cyclops_two_channel_token(valid_token)
+    database.revoke_auth_session(claims["transaction_id"])
+    rev_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {valid_token}"})
+    assert rev_res.status_code == 401
+    assert rev_res.headers.get("x-cyclops-auth-reason") == "revoked_session"
+
+    # Database unavailable returns 503 with database_unavailable reason
+    valid_token_2 = make_jwt("sess-db-usr", "dbuser@example.com")
+    with patch("app.database.load_transaction", side_effect=RuntimeError("pg timeout")):
+        db_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {valid_token_2}"})
+    assert db_res.status_code == 503
+    assert db_res.headers.get("x-cyclops-auth-reason") == "database_unavailable"
+
+    # Missing signing key returns 503 with missing_signing_config reason
+    monkeypatch.delenv("CYCLOPS_SESSION_SIGNING_KEY", raising=False)
+    cfg_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {valid_token_2}"})
+    assert cfg_res.status_code == 503
+    assert cfg_res.headers.get("x-cyclops-auth-reason") == "missing_signing_config"

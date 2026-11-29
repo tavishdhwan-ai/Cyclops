@@ -24,7 +24,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) => {
   const pathname = usePathname();
-  const { user, profile, signOut, isSigningOut } = useAuth();
+  const { user, profile, isLoading, signOut, isSigningOut } = useAuth();
 
   const navItems = [
     { name: 'Home', href: '/', icon: Home },
@@ -76,6 +76,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
             <Link
               key={item.href}
               href={item.href}
+              prefetch={item.href === '/' ? undefined : false}
               onClick={handleLinkClick}
               className={`group flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-all ${
                 isActive
@@ -114,7 +115,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
 
       {/* User / Session Area */}
       <div className="border-t border-[#E5E5E5] dark:border-zinc-800/80 pt-3 px-1">
-        {user ? (
+        {isLoading && !user ? (
+          <div className="h-10 rounded-lg bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
+        ) : user ? (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <Link

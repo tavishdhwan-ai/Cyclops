@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
+const BACKEND_URL =
+  process.env.SENTINEL_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
 
 async function forwardRequest(request: NextRequest, pathParts: string[]) {
   const path = pathParts.join('/');
@@ -20,9 +21,20 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
     }
   });
 
-  // If path is logout and sentinel_session cookie is present, forward it authoritatively
+  // Authoritative HttpOnly sentinel_session cookie takes precedence for session checks and logout
   const sessionCookie = request.cookies.get('sentinel_session')?.value;
-  if (path === 'logout' && sessionCookie) {
+  if (path === 'session' && !sessionCookie && !request.headers.get('authorization')) {
+    return NextResponse.json(
+      {
+        authenticated: false,
+        code: 'missing_session_cookie',
+        detail: 'No active Cyclops session cookie found.',
+      },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  if ((path === 'logout' || path === 'session') && sessionCookie) {
     headers.set('Authorization', `Bearer ${sessionCookie}`);
   }
 
@@ -40,6 +52,7 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
       headers,
       body,
       cache: 'no-store',
+      signal: AbortSignal.timeout(25000),
     });
 
     const responseData = await backendRes.text();
@@ -50,28 +63,40 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
       // Non-JSON response
     }
 
+    const respHeaders: Record<string, string> = {
+      'Content-Type': backendRes.headers.get('content-type') || 'application/json',
+      'Cache-Control': 'no-store',
+    };
+    const authReason = backendRes.headers.get('x-cyclops-auth-reason');
+    if (authReason) {
+      respHeaders['X-Cyclops-Auth-Reason'] = authReason;
+    }
+
     const response = new NextResponse(responseData, {
       status: backendRes.status,
-      headers: {
-        'Content-Type': backendRes.headers.get('content-type') || 'application/json',
-      },
+      headers: respHeaders,
     });
 
-    // If session completion succeeded, set HttpOnly cookie
+    // If session completion succeeded, set authoritative HttpOnly cookie
+    const isHttps =
+      request.nextUrl.protocol === 'https:' ||
+      request.headers.get('x-forwarded-proto') === 'https';
+
     if ((path === 'complete' || path.endsWith('/complete')) && backendRes.ok && typeof json?.sessionToken === 'string') {
       response.cookies.set({
         name: 'sentinel_session',
         value: json.sessionToken,
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
+        secure: isHttps,
         sameSite: 'lax',
         path: '/',
         maxAge: 60 * 60 * 24 * 7, // 7 days
       });
     }
 
-    // If logging out, delete session cookie
-    if (path === 'logout') {
+    // Clear cookie on explicit logout or explicit cryptographic 401 rejection on /session.
+    // NEVER delete cookie on 5xx / 503 backend/database outages or cold starts.
+    if (path === 'logout' || (path === 'session' && backendRes.status === 401)) {
       response.cookies.delete('sentinel_session');
     }
 
@@ -82,11 +107,13 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
     return NextResponse.json(
       {
         error: 'Backend Connection Failed',
+        code: 'backend_unavailable',
+        temporaryUnavailable: true,
         message: 'Could not communicate with Sentinel AI backend authentication service. Please verify that the backend is running.',
-        detail: 'Could not communicate with Sentinel AI backend authentication service. Please verify that the backend is running on http://127.0.0.1:8000.',
+        detail: 'Could not communicate with Sentinel AI backend authentication service. Please verify that the backend is running.',
         correlationId,
       },
-      { status: 503 }
+      { status: 503, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 }

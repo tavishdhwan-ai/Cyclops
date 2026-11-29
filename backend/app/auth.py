@@ -45,7 +45,11 @@ class AuthConfigurationError(HTTPException):
     """Raised when required cryptographic authentication configuration is missing or invalid."""
 
     def __init__(self, detail: str = "Authentication signing configuration is unavailable."):
-        super().__init__(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+        super().__init__(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=detail,
+            headers={SESSION_REASON_HEADER: "missing_signing_config"},
+        )
 
 
 @dataclass(frozen=True)
@@ -161,13 +165,26 @@ def issue_cyclops_session_jwt(
     return jwt.encode(payload, signing_key, algorithm=CYCLOPS_JWT_ALGORITHM)
 
 
+SESSION_REASON_HEADER = "X-Cyclops-Auth-Reason"
+
+
+def _auth_401(detail: str, reason: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={
+            "WWW-Authenticate": "Bearer",
+            SESSION_REASON_HEADER: reason,
+        },
+    )
+
+
 def _extract_bearer_token(authorization: Optional[str]) -> str:
     if not authorization or not isinstance(authorization, str):
         logger.warning("Session check failed: reason=missing_authorization_header")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Full two-channel Cyclops authentication is required.",
-            headers={"WWW-Authenticate": "Bearer"},
+        raise _auth_401(
+            "Full two-channel Cyclops authentication is required.",
+            "missing_session_token",
         )
 
     raw_token = authorization.strip()
@@ -176,10 +193,9 @@ def _extract_bearer_token(authorization: Optional[str]) -> str:
 
     if not raw_token:
         logger.warning("Session check failed: reason=empty_bearer_token")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Cyclops session bearer token.",
-            headers={"WWW-Authenticate": "Bearer"},
+        raise _auth_401(
+            "Missing Cyclops session bearer token.",
+            "missing_session_token",
         )
     return raw_token
 
@@ -203,18 +219,12 @@ def decode_cyclops_two_channel_token(
         header = jwt.get_unverified_header(raw_token)
     except jwt.InvalidTokenError:
         logger.warning("Two-channel session check failed: reason=malformed_jwt_header")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session token.",
-        )
+        raise _auth_401("Invalid Cyclops session token.", "incorrect_jwt_claims")
 
     alg = str(header.get("alg") or "").upper()
     if alg != CYCLOPS_JWT_ALGORITHM:
         logger.warning("Two-channel session check failed: reason=disallowed_jwt_alg alg=%s", alg or "missing")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session token.",
-        )
+        raise _auth_401("Invalid Cyclops session token.", "incorrect_jwt_claims")
 
     required_claims = [
         "sub",
@@ -245,51 +255,33 @@ def decode_cyclops_two_channel_token(
         )
     except jwt.ExpiredSignatureError:
         logger.warning("Two-channel session check failed: reason=jwt_expired")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Cyclops session has expired. Please sign in again.",
-        )
+        raise _auth_401("Cyclops session has expired. Please sign in again.", "expired_session")
+    except jwt.InvalidSignatureError:
+        logger.warning("Two-channel session check failed: reason=invalid_jwt_signature")
+        raise _auth_401("Invalid Cyclops session signature.", "invalid_jwt_signature")
     except jwt.InvalidIssuerError:
         logger.warning("Two-channel session check failed: reason=invalid_issuer")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session issuer.",
-        )
+        raise _auth_401("Invalid Cyclops session issuer.", "incorrect_jwt_claims")
     except jwt.InvalidAudienceError:
         logger.warning("Two-channel session check failed: reason=invalid_audience")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session audience.",
-        )
+        raise _auth_401("Invalid Cyclops session audience.", "incorrect_jwt_claims")
     except jwt.MissingRequiredClaimError as exc:
         logger.warning("Two-channel session check failed: reason=missing_required_claim claim=%s", exc.claim)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Full two-channel biometric Cyclops verification is required.",
-        )
+        raise _auth_401("Full two-channel biometric Cyclops verification is required.", "incorrect_jwt_claims")
     except jwt.InvalidTokenError as exc:
         logger.warning(
             "Two-channel session check failed: reason=jwt_invalid err_type=%s",
             type(exc).__name__,
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session token.",
-        )
+        raise _auth_401("Invalid Cyclops session token.", "invalid_jwt_signature")
 
     if claims.get("purpose") != CYCLOPS_JWT_PURPOSE:
         logger.warning("Two-channel session check failed: reason=invalid_token_purpose")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session token purpose.",
-        )
+        raise _auth_401("Invalid Cyclops session token purpose.", "incorrect_jwt_claims")
 
     if str(claims.get("jti") or "") != str(claims.get("session_id") or ""):
         logger.warning("Two-channel session check failed: reason=jti_session_mismatch")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Cyclops session identity.",
-        )
+        raise _auth_401("Invalid Cyclops session identity.", "incorrect_jwt_claims")
 
     return claims
 
@@ -444,10 +436,7 @@ async def get_verified_two_channel_session(
             bool(transaction_id),
             security_tier,
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Full two-channel biometric Cyclops verification is required.",
-        )
+        raise _auth_401("Full two-channel biometric Cyclops verification is required.", "incorrect_jwt_claims")
 
     # Check in-memory revocation table maintained by auth_engine.revoke_session
     from app import auth_engine
@@ -455,10 +444,7 @@ async def get_verified_two_channel_session(
         mem_sess = auth_engine._ACTIVE_SESSIONS.get(session_id)
         if mem_sess and mem_sess.get("isRevoked"):
             logger.warning("Two-channel session check failed: reason=in_memory_session_revoked")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Cyclops session has been revoked.",
-            )
+            raise _auth_401("Cyclops session has been revoked.", "revoked_session")
 
     # Verify authoritative DB auth_sessions record
     try:
@@ -471,6 +457,7 @@ async def get_verified_two_channel_session(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Session verification service is temporarily unavailable. Please try again shortly.",
+            headers={SESSION_REASON_HEADER: "database_unavailable"},
         )
 
     if not tx:
@@ -478,20 +465,14 @@ async def get_verified_two_channel_session(
             "Two-channel session check failed: reason=transaction_not_found tx_prefix=%s",
             transaction_id[:8],
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Associated Cyclops session record was not found.",
-        )
+        raise _auth_401("Associated Cyclops session record was not found.", "missing_database_session")
 
     if tx.get("isRevoked") or tx.get("state") == auth_engine.STATE_REVOKED:
         logger.warning(
             "Two-channel session check failed: reason=transaction_revoked tx_prefix=%s",
             transaction_id[:8],
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="This Cyclops session has been revoked.",
-        )
+        raise _auth_401("This Cyclops session has been revoked.", "revoked_session")
 
     if not (tx.get("emailVerified") and tx.get("mobileVerified") and tx.get("biometricVerified")):
         logger.warning(
@@ -500,20 +481,14 @@ async def get_verified_two_channel_session(
             bool(tx.get("mobileVerified")),
             bool(tx.get("biometricVerified")),
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Two-channel verification is incomplete for this session.",
-        )
+        raise _auth_401("Two-channel verification is incomplete for this session.", "incorrect_jwt_claims")
 
     if tx.get("state") != auth_engine.STATE_AUTHENTICATED:
         logger.warning(
             "Two-channel session check failed: reason=invalid_transaction_state state=%s",
             tx.get("state"),
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Cyclops session is not in an authenticated state.",
-        )
+        raise _auth_401("Cyclops session is not in an authenticated state.", "incorrect_jwt_claims")
 
     tx_uid = _normalize_id_for_session(tx.get("userId"))
     claim_uid = _normalize_id_for_session(user_id)
