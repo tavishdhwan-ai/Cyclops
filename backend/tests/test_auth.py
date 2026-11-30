@@ -489,3 +489,69 @@ def test_auth_session_endpoint_and_diagnostic_reasons(monkeypatch):
     cfg_res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {valid_token_2}"})
     assert cfg_res.status_code == 503
     assert cfg_res.headers.get("x-cyclops-auth-reason") == "missing_signing_config"
+
+
+def test_session_verify_mode_skips_profile_query_and_pg_pool_reuses_connections(monkeypatch):
+    """Verify lightweight ?mode=verify skips get_user_profile and PGConnectionPool reuses connections safely."""
+    from unittest.mock import patch, MagicMock
+    from app import postgres_database
+
+    tok = make_jwt("sess-verify-mode-usr", "verify@example.com")
+    with patch("app.main.get_user_profile") as prof_mock:
+        res = client.get("/api/auth/session?mode=verify", headers={"Authorization": f"Bearer {tok}"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["authenticated"] is True
+        assert body["userId"] == "sess-verify-mode-usr"
+        assert "profile" not in body
+        assert res.headers.get("server-timing") == "profile;dur=0.0"
+        prof_mock.assert_not_called()
+
+    # Verify PostgreSQL connection pooling reuses a single live connection across multiple queries
+    opened_conns = []
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+            self.broken = False
+            self.rollbacks = 0
+
+        def cursor(self):
+            cur = MagicMock()
+            cur.__enter__ = lambda s: s
+            cur.__exit__ = lambda s, *a: False
+            return cur
+
+        def rollback(self):
+            self.rollbacks += 1
+
+        def commit(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    def fake_open(_url):
+        c = FakeConn()
+        opened_conns.append(c)
+        return c
+
+    postgres_database._PG_POOLS.clear()
+    monkeypatch.setenv("SENTINEL_DATABASE_URL", "postgresql://user:pass@localhost:5432/cyclops_pool_test")
+    with patch.object(postgres_database, "_open_raw_pg_connection", side_effect=fake_open):
+        for _ in range(5):
+            with postgres_database.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1;")
+        assert len(opened_conns) == 1, f"Expected pooled connection reuse (1 open), got {len(opened_conns)}"
+        assert not opened_conns[0].closed
+        assert opened_conns[0].rollbacks == 5
+
+        # Broken/erroring transaction must discard and close connection instead of returning it to pool
+        try:
+            with postgres_database.get_pg_connection() as conn:
+                raise RuntimeError("simulated query failure")
+        except RuntimeError:
+            pass
+        assert opened_conns[0].closed is True
+    postgres_database._PG_POOLS.clear()

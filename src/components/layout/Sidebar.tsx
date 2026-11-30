@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -13,6 +13,7 @@ import {
   Settings,
   LogIn,
   LogOut,
+  Loader2,
 } from 'lucide-react';
 import { ThemeToggle } from '../ui/ThemeToggle';
 import { useAuth } from '../../context/AuthContext';
@@ -25,6 +26,11 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) => {
   const pathname = usePathname();
   const { user, profile, isLoading, signOut, isSigningOut } = useAuth();
+  const [navigatingTo, setNavigatingTo] = useState<string | null>(null);
+
+  useEffect(() => {
+    setNavigatingTo(null);
+  }, [pathname]);
 
   const navItems = [
     { name: 'Home', href: '/', icon: Home },
@@ -35,7 +41,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
     { name: 'Settings', href: '/settings', icon: Settings },
   ];
 
-  const handleLinkClick = () => {
+  const handleLinkClick = (href?: string) => {
+    if (href && href !== pathname) {
+      setNavigatingTo(href);
+    }
     if (setMobileOpen) setMobileOpen(false);
   };
 
@@ -72,26 +81,32 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
               : pathname.startsWith(item.href);
           const Icon = item.icon;
 
+          const isPending = navigatingTo === item.href && !isActive;
+
           return (
             <Link
               key={item.href}
               href={item.href}
               prefetch={item.href === '/' ? undefined : false}
-              onClick={handleLinkClick}
+              onClick={() => handleLinkClick(item.href)}
               className={`group flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-all ${
-                isActive
+                isActive || isPending
                   ? 'bg-zinc-100 text-[#111111] dark:bg-zinc-800 dark:text-[#FFFFFF] border border-[#E5E5E5] dark:border-zinc-700/60 font-semibold shadow-xs'
                   : 'text-[#737373] dark:text-zinc-400 hover:bg-[#FAFAFA] dark:hover:bg-zinc-900/80 hover:text-[#111111] dark:hover:text-zinc-200'
               }`}
             >
               <div className="flex items-center gap-3">
-                <Icon
-                  className={`h-4 w-4 transition-colors ${
-                    isActive
-                      ? 'text-[#111111] dark:text-[#FFFFFF]'
-                      : 'text-[#737373] dark:text-zinc-400 group-hover:text-[#111111] dark:group-hover:text-zinc-300'
-                  }`}
-                />
+                {isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-[#111111] dark:text-[#FFFFFF]" />
+                ) : (
+                  <Icon
+                    className={`h-4 w-4 transition-colors ${
+                      isActive
+                        ? 'text-[#111111] dark:text-[#FFFFFF]'
+                        : 'text-[#737373] dark:text-zinc-400 group-hover:text-[#111111] dark:group-hover:text-zinc-300'
+                    }`}
+                  />
+                )}
                 <span>{item.name}</span>
               </div>
             </Link>
@@ -122,7 +137,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
             <div className="flex items-center justify-between">
               <Link
                 href="/settings"
-                onClick={handleLinkClick}
+                prefetch={false}
+                onClick={() => handleLinkClick('/settings')}
                 className="flex items-center gap-2.5 min-w-0 hover:opacity-80 transition-opacity flex-1"
               >
                 <div className="h-8 w-8 rounded-full border border-[#E5E5E5] dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center text-[#111111] dark:text-[#FFFFFF] shrink-0 font-bold text-xs">
@@ -139,7 +155,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
               </Link>
               <Link
                 href="/settings"
-                onClick={handleLinkClick}
+                prefetch={false}
+                onClick={() => handleLinkClick('/settings')}
                 title="Account Settings"
                 className="text-[#737373] hover:text-[#111111] dark:text-zinc-400 dark:hover:text-zinc-200 p-1"
               >
@@ -174,7 +191,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, setMobileOpen }) =
         ) : (
           <Link
             href="/login"
-            onClick={handleLinkClick}
+            onClick={() => handleLinkClick('/login')}
             className="w-full flex items-center justify-between gap-2 rounded-lg border border-[#E5E5E5] dark:border-zinc-800 bg-[#FAFAFA] dark:bg-zinc-900/60 p-2 text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:border-zinc-400 dark:hover:border-zinc-600 transition-colors"
           >
             <div className="flex items-center gap-2">

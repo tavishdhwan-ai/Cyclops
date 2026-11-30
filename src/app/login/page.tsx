@@ -26,6 +26,20 @@ import {
 
 import { InternationalPhoneInput } from '../../components/ui/InternationalPhoneInput';
 
+const PENDING_PUSH_STORAGE_KEY = 'sentinel_pending_push_tx';
+
+function computeRemainingSeconds(expiresAt: number, clockOffsetSec: number): number {
+  const syncedNowSec = Date.now() / 1000 + clockOffsetSec;
+  return Math.max(0, Math.ceil(expiresAt - syncedNowSec));
+}
+
+function formatCountdown(seconds: number | null): string {
+  if (seconds === null || seconds < 0) return '00:00';
+  const mins = String(Math.floor(seconds / 60)).padStart(2, '0');
+  const secs = String(seconds % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
 
 export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'signup' } = {}) {
   const router = useRouter();
@@ -105,6 +119,36 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
   const [showPushQrFallback, setShowPushQrFallback] = useState(false);
   const [copiedPushLink, setCopiedPushLink] = useState(false);
   const [useEmailFallbackForLogin, setUseEmailFallbackForLogin] = useState(false);
+  const pushClockOffsetRef = useRef<number>(0);
+  const txClockOffsetRef = useRef<number>(0);
+
+  const clearPendingPushStorage = useCallback(() => {
+    try {
+      sessionStorage.removeItem(PENDING_PUSH_STORAGE_KEY);
+    } catch {}
+  }, []);
+
+  // Restore active Push-To-Approve transaction across page refreshes without resetting original deadline
+  useEffect(() => {
+    if (typeof window === 'undefined' || urlStep === 'mobile_waiting') return;
+    try {
+      const raw = sessionStorage.getItem(PENDING_PUSH_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        tx?: string;
+        phone?: string;
+        expiresAt?: number;
+      };
+      if (saved?.tx) {
+        setPushTx(saved.tx);
+        if (saved.phone) setPhone(saved.phone);
+        if (typeof saved.expiresAt === 'number') setPushExpiresAt(saved.expiresAt);
+        setFlowStep('push_waiting');
+      }
+    } catch {
+      clearPendingPushStorage();
+    }
+  }, [urlStep, clearPendingPushStorage]);
 
   // Generate Push QR Code data URL when pushMobileUrl is available
   useEffect(() => {
@@ -168,15 +212,36 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
     const pollPushStatus = async () => {
       if (completingRef.current) return;
       try {
-        const res = await fetch(`/api/auth/push-login/status/${encodeURIComponent(pushTx)}`);
+        const res = await fetch(`/api/auth/push-login/status/${encodeURIComponent(pushTx)}`, {
+          cache: 'no-store',
+        });
         if (!res.ok) return;
         const data = await res.json();
         if (!active || completingRef.current) return;
 
+        if (typeof data.serverTime === 'number') {
+          pushClockOffsetRef.current = data.serverTime - Date.now() / 1000;
+        } else if (typeof data.expiresAt === 'number' && typeof data.secondsRemaining === 'number') {
+          pushClockOffsetRef.current = data.expiresAt - data.secondsRemaining - Date.now() / 1000;
+        }
+
+        if (typeof data.expiresAt === 'number') {
+          setPushExpiresAt(data.expiresAt);
+        }
+
         setPushState(data.state);
 
-        if (data.authenticated || data.state === 'AUTHENTICATED') {
+        if (data.state === 'EXPIRED' || data.state === 'REJECTED' || data.exists === false) {
+          clearPendingPushStorage();
+          if (data.state === 'EXPIRED') {
+            setPushSecondsRemaining(0);
+          }
+          return;
+        }
+
+        if (data.authenticated || data.state === 'AUTHENTICATED' || data.state === 'COMPLETED') {
           completingRef.current = true;
+          clearPendingPushStorage();
           setFlowStep('completing');
           const sessionRes = await completeSession(pushTx, true);
           if (sessionRes.success) {
@@ -203,9 +268,9 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
       active = false;
       clearInterval(interval);
     };
-  }, [flowStep, pushTx, completeSession, nextDestination, router]);
+  }, [flowStep, pushTx, completeSession, nextDestination, router, clearPendingPushStorage]);
 
-  // Push-To-Approve Countdown Timer
+  // Push-To-Approve Countdown Timer synced with backend expiresAt
   useEffect(() => {
     if (!pushExpiresAt || flowStep !== 'push_waiting') {
       setPushSecondsRemaining(null);
@@ -213,17 +278,29 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
     }
 
     const updatePushTimer = () => {
-      const diff = Math.max(0, Math.floor(pushExpiresAt - Date.now() / 1000));
+      const diff = computeRemainingSeconds(pushExpiresAt, pushClockOffsetRef.current);
       setPushSecondsRemaining(diff);
       if (diff <= 0) {
-        setPushState('EXPIRED');
+        // Never cancel an already-verified or finalizing authentication
+        setPushState((prev) => {
+          if (
+            completingRef.current ||
+            prev === 'AUTHENTICATED' ||
+            prev === 'COMPLETED' ||
+            prev === 'REJECTED'
+          ) {
+            return prev;
+          }
+          clearPendingPushStorage();
+          return 'EXPIRED';
+        });
       }
     };
 
     updatePushTimer();
-    const interval = setInterval(updatePushTimer, 1000);
+    const interval = setInterval(updatePushTimer, 500);
     return () => clearInterval(interval);
-  }, [pushExpiresAt, flowStep]);
+  }, [pushExpiresAt, flowStep, clearPendingPushStorage]);
 
   // Generate QR Code data URL when mobileVerificationUrl is available
   useEffect(() => {
@@ -356,10 +433,25 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
         }
 
         const data = await res.json();
+        if (typeof data.serverTime === 'number') {
+          pushClockOffsetRef.current = data.serverTime - Date.now() / 1000;
+        } else if (typeof data.expiresAt === 'number' && typeof data.secondsRemaining === 'number') {
+          pushClockOffsetRef.current = data.expiresAt - data.secondsRemaining - Date.now() / 1000;
+        }
         setPushTx(data.transactionId);
         setPushState(data.state || 'PENDING_APPROVAL');
         setPushExpiresAt(data.expiresAt);
         setPushMobileUrl(data.mobileApprovalUrl || null);
+        try {
+          sessionStorage.setItem(
+            PENDING_PUSH_STORAGE_KEY,
+            JSON.stringify({
+              tx: data.transactionId,
+              phone: phoneVal.normalized,
+              expiresAt: data.expiresAt,
+            })
+          );
+        } catch {}
         setFlowStep('push_waiting');
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'An unexpected error occurred starting login.';
@@ -426,11 +518,17 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
         });
       }
 
+      if (typeof data.serverTime === 'number') {
+        txClockOffsetRef.current = data.serverTime - Date.now() / 1000;
+      } else if (typeof data.expiresAt === 'number' && typeof data.secondsRemaining === 'number') {
+        txClockOffsetRef.current = data.expiresAt - data.secondsRemaining - Date.now() / 1000;
+      }
+
       if (data.expiresAt) {
         setTxExpiresAt(data.expiresAt);
       }
 
-      if (data.state === 'EXPIRED') {
+      if (data.state === 'EXPIRED' && !completingRef.current) {
         setGeneralError('This authorization transaction has expired. Please restart sign-in.');
         setFlowStep('input');
         return;
@@ -459,7 +557,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
     }
   }, [activeTx, completeSession, nextDestination, router]);
 
-  // Transaction countdown timer
+  // Transaction countdown timer synced with backend expiresAt
   useEffect(() => {
     if (!txExpiresAt || (flowStep !== 'mobile_waiting' && flowStep !== 'email_sent')) {
       setSecondsRemaining(null);
@@ -467,16 +565,16 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
     }
 
     const updateTimer = () => {
-      const diff = Math.max(0, Math.floor(txExpiresAt - Date.now() / 1000));
+      const diff = computeRemainingSeconds(txExpiresAt, txClockOffsetRef.current);
       setSecondsRemaining(diff);
-      if (diff <= 0 && flowStep === 'mobile_waiting') {
+      if (diff <= 0 && flowStep === 'mobile_waiting' && !completingRef.current) {
         setGeneralError('Your authorization transaction has expired. Please sign in again.');
         setFlowStep('input');
       }
     };
 
     updateTimer();
-    const timerInterval = setInterval(updateTimer, 1000);
+    const timerInterval = setInterval(updateTimer, 500);
     return () => clearInterval(timerInterval);
   }, [txExpiresAt, flowStep]);
 
@@ -1041,8 +1139,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                   <div className="flex items-center gap-1 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                     <Clock className="h-3.5 w-3.5 text-zinc-400" />
                     <span>
-                      Expires in {Math.floor(secondsRemaining / 60)}:
-                      {String(secondsRemaining % 60).padStart(2, '0')}
+                      Expires in {formatCountdown(secondsRemaining)}
                     </span>
                   </div>
                 )}
@@ -1107,7 +1204,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                   {pushState === 'REJECTED'
                     ? 'The login request was declined on your mobile device.'
                     : pushState === 'EXPIRED'
-                    ? 'The 2-minute authorization window has expired.'
+                    ? 'The 4-minute authorization window has expired.'
                     : pushState === 'AWAITING_PASSKEY'
                     ? 'Please authorize using your fingerprint or Face ID on your mobile device.'
                     : `We sent a push notification to ${maskPhoneNumber(phone)}. Tap "Yes, it's me" on your device.`}
@@ -1152,9 +1249,7 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                     <span>Time Remaining</span>
                   </span>
                   <span className="font-mono font-bold text-zinc-800 dark:text-zinc-200">
-                    {pushSecondsRemaining !== null && pushSecondsRemaining >= 0
-                      ? `${Math.floor(pushSecondsRemaining / 60)}:${String(pushSecondsRemaining % 60).padStart(2, '0')}`
-                      : '0:00'}
+                    {formatCountdown(pushSecondsRemaining)}
                   </span>
                 </div>
               </div>
@@ -1164,8 +1259,10 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                 <button
                   type="button"
                   onClick={() => {
+                    clearPendingPushStorage();
                     setFlowStep('input');
                     setPushTx('');
+                    setPushExpiresAt(null);
                   }}
                   className="w-full py-2.5 px-4 rounded-lg bg-zinc-900 text-white dark:bg-white dark:text-zinc-900 text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer shadow-xs"
                 >
@@ -1250,9 +1347,11 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                 <button
                   type="button"
                   onClick={() => {
+                    clearPendingPushStorage();
                     setUseEmailFallbackForLogin(true);
                     setFlowStep('input');
                     setPushTx('');
+                    setPushExpiresAt(null);
                   }}
                   className="w-full text-center text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline cursor-pointer"
                 >
@@ -1262,8 +1361,10 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
                 <button
                   type="button"
                   onClick={() => {
+                    clearPendingPushStorage();
                     setFlowStep('input');
                     setPushTx('');
+                    setPushExpiresAt(null);
                   }}
                   className="w-full py-2 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
                 >

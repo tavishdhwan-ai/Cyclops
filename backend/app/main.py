@@ -3,10 +3,11 @@ import secrets
 import base64
 import time
 from typing import Optional, Dict, Any, List
-from fastapi import FastAPI, Request, status, UploadFile, File, Header, HTTPException, Depends, Query
+from fastapi import FastAPI, Request, Response, status, UploadFile, File, Header, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
+from starlette.concurrency import run_in_threadpool
 from app import database
 
 logger = logging.getLogger("sentinel.main")
@@ -608,13 +609,29 @@ async def auth_webauthn_verify_endpoint(
 
 @app.get("/api/auth/session", tags=["Sentinel Auth"])
 async def auth_session_status_endpoint(
+    response: Response,
+    mode: Optional[str] = Query(None),
     session_ctx: TwoChannelSessionContext = Depends(get_verified_two_channel_session),
 ):
     """
     Authoritative server-side verification endpoint for the current Cyclops two-channel session.
     Validates JWT cryptographic signature, claims, expiry, and PostgreSQL/SQLite non-revocation.
+    When mode='verify', skips redundant profile hydration for lightweight middleware verification.
     """
-    prof = get_user_profile(session_ctx.user_id)
+    response.headers["Cache-Control"] = "no-store"
+    if mode == "verify":
+        response.headers["Server-Timing"] = "profile;dur=0.0"
+        return {
+            "authenticated": True,
+            "sessionId": session_ctx.session_id,
+            "transactionId": session_ctx.transaction_id,
+            "userId": session_ctx.user_id,
+        }
+
+    t0 = time.perf_counter()
+    prof = await run_in_threadpool(get_user_profile, session_ctx.user_id)
+    profile_ms = (time.perf_counter() - t0) * 1000.0
+    response.headers["Server-Timing"] = f"profile;dur={profile_ms:.1f}"
     email = session_ctx.email or prof.get("email") or ""
     display_name = prof.get("displayName") or prof.get("fullName") or (email.split("@")[0] if email else "Cyclops User")
     return {

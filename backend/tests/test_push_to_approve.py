@@ -363,3 +363,117 @@ def test_push_login_atomic_concurrent_finalization():
     statuses = [r.status_code for r in results]
     assert statuses.count(200) == 1, f"Expected strictly 1 winner, got {statuses}"
     assert statuses.count(400) == 5
+
+
+def test_push_login_four_minute_window_sync_refresh_and_expiry(monkeypatch):
+    """
+    Verify:
+    1. Push-To-Approve transaction lifetime is exactly 240 seconds (4 minutes).
+    2. Polling (/status), refreshing mobile (/details), and repeated /approve clicks never extend expiresAt.
+    3. Verification at e.g. +235s (beyond legacy 120s limit, within 240s) succeeds and finalizes a 7-day session.
+    4. Unverified transactions at >= 240s (00:00) transition to EXPIRED and reject approval/finalization.
+    """
+    from app import push_auth_engine
+
+    with push_auth_engine._engine_lock:
+        push_auth_engine._RATE_LIMITS.clear()
+
+    base_t = time.time() - 300.0
+    now_ref = [base_t]
+    monkeypatch.setattr(push_auth_engine.time, "time", lambda: now_ref[0])
+
+    assert push_auth_engine.PUSH_AUTH_TIMEOUT_SECONDS == 240.0
+
+    user = setup_test_user_with_passkey_and_push(phone="+14155553344", user_id="usr_timeout_ok")
+    start_res = client.post("/api/auth/push-login/start", json={"phoneNumber": user["phoneNumber"]})
+    assert start_res.status_code == 200
+    start_data = start_res.json()
+    tx_id = start_data["transactionId"]
+    mob_tok = start_data["mobileApprovalUrl"].split("tok=")[1]
+    original_expires = start_data["expiresAt"]
+
+    assert original_expires == pytest.approx(base_t + 240.0, abs=0.01)
+    assert start_data["secondsRemaining"] == 240
+    assert start_data["serverTime"] == pytest.approx(base_t, abs=0.01)
+
+    # Advance 180 seconds (beyond old 120s window, still inside 240s window)
+    now_ref[0] = base_t + 180.0
+    status_res = client.get(f"/api/auth/push-login/status/{tx_id}")
+    assert status_res.status_code == 200
+    assert status_res.json()["expiresAt"] == original_expires
+    assert status_res.json()["secondsRemaining"] == 60
+    assert status_res.json()["state"] == STATE_PENDING_APPROVAL
+
+    details_res = client.get(f"/api/auth/push-login/details?tx={tx_id}&tok={mob_tok}")
+    assert details_res.status_code == 200
+    assert details_res.json()["expiresAt"] == original_expires
+    assert details_res.json()["secondsRemaining"] == 60
+
+    # Repeated /approve clicks must never extend expiresAt, and WebAuthn timeout reflects remaining window
+    app_1 = client.post("/api/auth/push-login/approve", json={"transactionId": tx_id, "token": mob_tok})
+    assert app_1.status_code == 200
+    assert app_1.json()["webauthnOptions"]["timeout"] == 60000
+    app_2 = client.post("/api/auth/push-login/approve", json={"transactionId": tx_id, "token": mob_tok})
+    assert app_2.status_code == 200
+    assert client.get(f"/api/auth/push-login/status/{tx_id}").json()["expiresAt"] == original_expires
+
+    # Complete verification at +235s (5s left before 240s deadline) -> must succeed cleanly
+    now_ref[0] = base_t + 235.0
+    challenge = app_2.json()["webauthnOptions"]["challenge"]
+    assertion = _generate_test_assertion(
+        private_key=user["privateKey"],
+        cred_id=base64url_to_bytes(user["credentialId"]),
+        challenge=challenge,
+        sign_count=15,
+    )
+    verify_res = client.post(
+        "/api/auth/push-login/verify-passkey",
+        json={
+            "transactionId": tx_id,
+            "token": mob_tok,
+            "credentialId": user["credentialId"],
+            "clientDataJSON": assertion["response"]["clientDataJSON"],
+            "authenticatorData": assertion["response"]["authenticatorData"],
+            "signature": assertion["response"]["signature"],
+        },
+    )
+    assert verify_res.status_code == 200
+    assert verify_res.json()["state"] == STATE_AUTHENTICATED
+
+    comp_res = client.post("/api/auth/push-login/complete", json={"transactionId": tx_id})
+    assert comp_res.status_code == 200
+    from app.auth import decode_cyclops_two_channel_token
+    sess_tok = comp_res.json()["sessionToken"]
+    claims = decode_cyclops_two_channel_token(sess_tok)
+    # 7-day authenticated session lifetime preserved untouched
+    assert (claims["exp"] - claims["iat"]) == 86400 * 7
+    sess_check = client.get("/api/auth/session", headers={"Authorization": f"Bearer {sess_tok}"})
+    assert sess_check.status_code == 200
+    assert sess_check.json()["authenticated"] is True
+
+    # Now verify exact expiry at countdown 00:00 (>= 240s) for unverified transaction
+    now_ref[0] = base_t + 500.0
+    user2 = setup_test_user_with_passkey_and_push(phone="+14155553355", user_id="usr_timeout_exp")
+    s2 = client.post("/api/auth/push-login/start", json={"phoneNumber": user2["phoneNumber"]}).json()
+    tx2 = s2["transactionId"]
+    tok2 = s2["mobileApprovalUrl"].split("tok=")[1]
+    assert s2["secondsRemaining"] == 240
+
+    # At exact 240s boundary -> EXPIRED and secondsRemaining == 0
+    now_ref[0] = (base_t + 500.0) + 240.0
+    st2 = client.get(f"/api/auth/push-login/status/{tx2}").json()
+    assert st2["state"] == STATE_EXPIRED
+    assert st2["isExpired"] is True
+    assert st2["secondsRemaining"] == 0
+
+    det2 = client.get(f"/api/auth/push-login/details?tx={tx2}&tok={tok2}").json()
+    assert det2["state"] == STATE_EXPIRED
+    assert det2["secondsRemaining"] == 0
+
+    app_exp = client.post("/api/auth/push-login/approve", json={"transactionId": tx2, "token": tok2})
+    assert app_exp.status_code == 400
+    assert "expired" in app_exp.json()["detail"].lower()
+
+    comp_exp = client.post("/api/auth/push-login/complete", json={"transactionId": tx2})
+    assert comp_exp.status_code == 400
+    assert "expired" in comp_exp.json()["detail"].lower()

@@ -92,7 +92,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof window !== 'undefined') {
       try {
         return localStorage.getItem(LOCAL_STORAGE_TOKEN_KEY);
-      } catch {}
+      } catch { }
     }
     return null;
   });
@@ -102,7 +102,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const saved = localStorage.getItem(LOCAL_STORAGE_USER_KEY);
         if (saved) return JSON.parse(saved);
-      } catch {}
+      } catch { }
     }
     return null;
   });
@@ -112,7 +112,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const saved = localStorage.getItem(LOCAL_STORAGE_PROFILE_KEY);
         if (saved) return JSON.parse(saved);
-      } catch {}
+      } catch { }
     }
     return defaultProfile;
   });
@@ -121,91 +121,117 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>('loading');
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
   const completingPromiseRef = useRef<Promise<{ success: boolean; user?: AuthUser; onboardingCompleted?: boolean; error?: string }> | null>(null);
+  const restorePromiseRef = useRef<Promise<void> | null>(null);
+  const restoreRetryCountRef = useRef<number>(0);
 
   const clearLocalSessionState = useCallback(() => {
     try {
       localStorage.removeItem(LOCAL_STORAGE_USER_KEY);
       localStorage.removeItem(LOCAL_STORAGE_PROFILE_KEY);
       localStorage.removeItem(LOCAL_STORAGE_TOKEN_KEY);
-    } catch {}
+    } catch { }
     setSessionToken(null);
     setUser(null);
     setProfile(defaultProfile);
   }, []);
 
   // Authoritatively validate and restore the two-channel Cyclops session from FastAPI via HttpOnly cookie.
-  // Never trusts Supabase Gate-1 browser state alone and never clears user state on 503/network outages.
+  // Deduplicates concurrent callers and never clears user state on 503/network outages.
   const restoreSession = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const res = await fetch('/api/auth/session', {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(25000),
-      });
+    if (restorePromiseRef.current) {
+      return restorePromiseRef.current;
+    }
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.authenticated && data?.user) {
-          const authUser: AuthUser = {
-            id: data.user.id,
-            email: data.user.email || '',
-            phoneNumber: data.user.phoneNumber || '',
-            displayName: data.user.displayName || '',
-            fullName: data.user.fullName || '',
-            username: data.user.username || '',
-            avatarUrl: data.user.avatarUrl || undefined,
-            securityTier: data.user.securityTier || 2,
-            onboardingCompleted: Boolean(data.user.onboardingCompleted),
-          };
-          setUser(authUser);
-          try {
-            localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
-          } catch {}
+    const promise = (async () => {
+      setIsLoading(true);
+      try {
+        const res = await fetch('/api/auth/session', {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(25000),
+        });
 
-          if (data.profile) {
-            const fullProfile: UserProfile = {
-              displayName: data.profile.displayName || authUser.displayName || '',
-              fullName: data.profile.fullName || '',
-              username: data.profile.username || '',
-              country: data.profile.country || '',
-              profilePictureUrl: data.profile.profilePictureUrl || authUser.avatarUrl || '',
-              dateOfBirth: data.profile.dateOfBirth || '',
-              preferredLanguage: data.profile.preferredLanguage || 'en',
-              timeZone: data.profile.timeZone || 'UTC',
-              goal: data.profile.goal || '',
-              concerns: data.profile.concerns || [],
-              experience: data.profile.experience || '',
-              onboardingCompleted: Boolean(data.profile.onboardingCompleted ?? authUser.onboardingCompleted),
-              securityTier: 2,
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.authenticated && data?.user) {
+            const authUser: AuthUser = {
+              id: data.user.id,
+              email: data.user.email || '',
+              phoneNumber: data.user.phoneNumber || '',
+              displayName: data.user.displayName || '',
+              fullName: data.user.fullName || '',
+              username: data.user.username || '',
+              avatarUrl: data.user.avatarUrl || undefined,
+              securityTier: data.user.securityTier || 2,
+              onboardingCompleted: Boolean(data.user.onboardingCompleted),
             };
-            setProfile(fullProfile);
+            setUser(authUser);
             try {
-              localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
-            } catch {}
+              localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
+            } catch { }
+
+            if (data.profile) {
+              const fullProfile: UserProfile = {
+                displayName: data.profile.displayName || authUser.displayName || '',
+                fullName: data.profile.fullName || '',
+                username: data.profile.username || '',
+                country: data.profile.country || '',
+                profilePictureUrl: data.profile.profilePictureUrl || authUser.avatarUrl || '',
+                dateOfBirth: data.profile.dateOfBirth || '',
+                preferredLanguage: data.profile.preferredLanguage || 'en',
+                timeZone: data.profile.timeZone || 'UTC',
+                goal: data.profile.goal || '',
+                concerns: data.profile.concerns || [],
+                experience: data.profile.experience || '',
+                onboardingCompleted: Boolean(data.profile.onboardingCompleted ?? authUser.onboardingCompleted),
+                securityTier: 2,
+              };
+              setProfile(fullProfile);
+              try {
+                localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
+              } catch { }
+            }
+            restoreRetryCountRef.current = 0;
+            setSessionStatus('authenticated');
+            return;
           }
-          setSessionStatus('authenticated');
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          restoreRetryCountRef.current = 0;
+          clearLocalSessionState();
+          setSessionStatus('unauthenticated');
           return;
         }
-      }
 
-      if (res.status === 401 || res.status === 403) {
-        clearLocalSessionState();
-        setSessionStatus('unauthenticated');
-        return;
+        // Transient 5xx / 503 (e.g. Render cold start or keep-alive reset):
+        // Preserve existing user/profile state and HttpOnly cookie, and retry once automatically.
+        console.warn(`[Sentinel Auth] Session verification temporarily unavailable (HTTP ${res.status}); preserving local session state.`);
+        setSessionStatus('unavailable');
+        if (restoreRetryCountRef.current < 1) {
+          restoreRetryCountRef.current += 1;
+          setTimeout(() => {
+            restoreSession();
+          }, 800);
+        }
+      } catch (err) {
+        console.warn('[Sentinel Auth] Could not reach session endpoint; preserving local state:', err);
+        setSessionStatus('unavailable');
+        if (restoreRetryCountRef.current < 1) {
+          restoreRetryCountRef.current += 1;
+          setTimeout(() => {
+            restoreSession();
+          }, 800);
+        }
+      } finally {
+        setIsLoading(false);
+        restorePromiseRef.current = null;
       }
+    })();
 
-      // Transient 5xx / 503 (e.g. Render cold start or temporary DB unavailability):
-      // Preserve existing user/profile state and HttpOnly cookie.
-      console.warn(`[Sentinel Auth] Session verification temporarily unavailable (HTTP ${res.status}); preserving local session state.`);
-      setSessionStatus('unavailable');
-    } catch (err) {
-      console.warn('[Sentinel Auth] Could not reach session endpoint; preserving local state:', err);
-      setSessionStatus('unavailable');
-    } finally {
-      setIsLoading(false);
-    }
+    restorePromiseRef.current = promise;
+    return promise;
   }, [clearLocalSessionState]);
 
   useEffect(() => {
@@ -260,12 +286,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const supabasePromise =
           supabase && configured
             ? supabase.auth.signInWithOtp({
-                email: emailVal.normalized,
-                options: {
-                  emailRedirectTo: callbackUrl,
-                  shouldCreateUser: true,
-                },
-              })
+              email: emailVal.normalized,
+              options: {
+                emailRedirectTo: callbackUrl,
+                shouldCreateUser: true,
+              },
+            })
             : Promise.resolve({ data: null, error: null });
 
         // Await both operations concurrently
@@ -376,7 +402,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setSessionToken(token);
             try {
               localStorage.setItem(LOCAL_STORAGE_TOKEN_KEY, token);
-            } catch {}
+            } catch { }
           }
 
           const onboardingCompleted = Boolean(
@@ -400,7 +426,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setIsLoading(false);
           try {
             localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(authUser));
-          } catch {}
+          } catch { }
 
           // Fetch fresh profile from backend (non-fatal if transient delay occurs)
           try {
@@ -431,7 +457,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setProfile(fullProfile);
               try {
                 localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
-              } catch {}
+              } catch { }
             }
           } catch (e) {
             console.warn('Could not load profile from backend:', e);
@@ -492,9 +518,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setProfile(fullProfile);
         try {
           localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(fullProfile));
-        } catch {}
+        } catch { }
       }
-    } catch {}
+    } catch { }
   }, [sessionToken, clearLocalSessionState]);
 
   // Update profile preferences
@@ -505,7 +531,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       try {
         localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(updated));
-      } catch {}
+      } catch { }
 
       const supabase = createClient();
       if (supabase && configured && user) {
@@ -550,7 +576,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setProfile(finalProfile);
         try {
           localStorage.setItem(LOCAL_STORAGE_PROFILE_KEY, JSON.stringify(finalProfile));
-        } catch {}
+        } catch { }
 
         if (user) {
           const updatedUser: AuthUser = {
@@ -564,7 +590,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(updatedUser);
           try {
             localStorage.setItem(LOCAL_STORAGE_USER_KEY, JSON.stringify(updatedUser));
-          } catch {}
+          } catch { }
         }
       } catch (e) {
         console.warn('Could not save profile to backend:', e);
@@ -610,9 +636,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const supabaseLogoutPromise =
         supabase && configured
           ? supabase.auth.signOut().catch((err) => {
-              console.warn('[Sentinel Auth] Supabase sign out notice:', err);
-              return null;
-            })
+            console.warn('[Sentinel Auth] Supabase sign out notice:', err);
+            return null;
+          })
           : Promise.resolve(null);
 
       // Wait for both concurrently (neither blocks the other)
@@ -627,7 +653,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.removeItem(LOCAL_STORAGE_TOKEN_KEY);
         document.cookie =
           'sentinel_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0; SameSite=Lax;';
-      } catch {}
+      } catch { }
 
       // 4. Reset in-memory state
       clearLocalSessionState();

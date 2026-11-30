@@ -867,7 +867,7 @@ def test_postgres_atomic_concurrent_finalization_and_passkey_guard(test_user_pai
                 "mobileTokenHash": hashlib.sha256(b"race_tok").hexdigest(),
                 "state": push_auth_engine.STATE_AUTHENTICATED,
                 "createdAt": time.time(),
-                "expiresAt": time.time() + 120,
+                "expiresAt": time.time() + 240,
             }
         )
 

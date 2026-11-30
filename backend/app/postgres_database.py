@@ -8,8 +8,11 @@ import re
 import json
 import time
 import uuid
+import queue
+import hashlib
 import secrets
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 
@@ -42,9 +45,113 @@ def is_driver_available() -> bool:
     return _driver is not None
 
 
+_PG_POOL_MAX_SIZE = 8
+_PG_IDLE_PING_SECONDS = 30.0
+_PG_POOLS_LOCK = threading.Lock()
+_PG_POOLS: Dict[str, queue.LifoQueue] = {}
+
+
+def _open_raw_pg_connection(conn_url: str):
+    t0 = time.perf_counter()
+    if _driver == "psycopg":
+        conn = psycopg.connect(
+            conn_url,
+            connect_timeout=5,
+            row_factory=dict_row,
+            prepare_threshold=None,
+        )
+    else:
+        conn = psycopg2.connect(conn_url, connect_timeout=5)
+        conn.cursor_factory = psycopg2.extras.RealDictCursor
+    connect_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info("Opened PostgreSQL connection: connect_ms=%.1f", connect_ms)
+    return conn
+
+
+def _is_conn_alive(conn, last_used_at: float) -> bool:
+    if conn is None:
+        return False
+    try:
+        if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            return False
+        if (time.time() - last_used_at) >= _PG_IDLE_PING_SECONDS:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+                cur.fetchone()
+            conn.rollback()
+        return True
+    except Exception:
+        return False
+
+
+class _PooledPGConnection:
+    """Thread-safe pooled PostgreSQL connection wrapper supporting `with get_pg_connection() as conn:`."""
+
+    def __init__(self, conn, pool: queue.LifoQueue):
+        self._conn = conn
+        self._pool = pool
+        self._released = False
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        self._release(discard=False)
+
+    def _release(self, discard: bool = False):
+        if self._released:
+            return
+        self._released = True
+        conn = self._conn
+        self._conn = None
+        if conn is None:
+            return
+        if discard or getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            # Clear any uncommitted read/transaction state before returning to pool
+            conn.rollback()
+            self._pool.put_nowait((conn, time.time()))
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._release(discard=exc_type is not None)
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
+def _get_pool_for_url(conn_url: str) -> queue.LifoQueue:
+    url_key = hashlib.sha256(conn_url.encode("utf-8")).hexdigest()[:16]
+    with _PG_POOLS_LOCK:
+        pool = _PG_POOLS.get(url_key)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=_PG_POOL_MAX_SIZE)
+            _PG_POOLS[url_key] = pool
+        return pool
+
+
 def get_pg_connection(custom_url: Optional[str] = None):
     """
-    Creates a thread-safe connection to PostgreSQL / Supabase.
+    Returns a pooled, thread-safe connection to PostgreSQL / Supabase.
     Enforces SSL mode 'require' for secure transport in production.
     """
     if not is_driver_available():
@@ -60,12 +167,24 @@ def get_pg_connection(custom_url: Optional[str] = None):
         separator = "&" if "?" in conn_url else "?"
         conn_url = f"{conn_url}{separator}sslmode=require"
 
-    if _driver == "psycopg":
-        return psycopg.connect(conn_url, connect_timeout=10, row_factory=dict_row)
-    else:
-        conn = psycopg2.connect(conn_url, connect_timeout=10)
-        conn.cursor_factory = psycopg2.extras.RealDictCursor
-        return conn
+    if custom_url:
+        return _open_raw_pg_connection(conn_url)
+
+    pool = _get_pool_for_url(conn_url)
+    while True:
+        try:
+            conn, last_used_at = pool.get_nowait()
+        except queue.Empty:
+            break
+        if _is_conn_alive(conn, last_used_at):
+            return _PooledPGConnection(conn, pool)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    conn = _open_raw_pg_connection(conn_url)
+    return _PooledPGConnection(conn, pool)
 
 
 def _ts_to_dt(ts: Optional[float]) -> Optional[datetime]:
@@ -1249,7 +1368,7 @@ def save_push_login_transaction(tx: Dict[str, Any]) -> None:
     phone = tx.get("phoneNumber") or tx.get("phone_number")
     token_hash = tx.get("mobileTokenHash") or tx.get("mobile_token_hash")
     created_at = tx.get("createdAt", tx.get("created_at", time.time()))
-    expires_at = tx.get("expiresAt", tx.get("expires_at", time.time() + 300))
+    expires_at = tx.get("expiresAt", tx.get("expires_at", time.time() + 240))
     approved_at = tx.get("approvedAt", tx.get("approved_at"))
     rejected_at = tx.get("rejectedAt", tx.get("rejected_at"))
     authenticated_at = tx.get("authenticatedAt", tx.get("authenticated_at"))

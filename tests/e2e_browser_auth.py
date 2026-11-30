@@ -540,11 +540,33 @@ def main() -> int:
             body={"phoneNumber": test_phone},
         )
         assert ps_code == 200
+        assert ps_data.get("secondsRemaining") == 240, f"Expected 240s Push-To-Approve timeout, got {ps_data}"
         ptx_id = ps_data["transactionId"]
         approval_rel = ps_data["mobileApprovalUrl"]
+        original_push_expires = ps_data["expiresAt"]
+
+        # Simulate active Push-To-Approve state in /login (same state saved on submit) & verify 04:00 UI + refresh preservation
+        cdp.eval_js(
+            f"sessionStorage.setItem('sentinel_pending_push_tx', JSON.stringify({{ tx: {json.dumps(ptx_id)}, phone: {json.dumps(test_phone)}, expiresAt: {original_push_expires} }}))"
+        )
+        cdp.call("Page.reload", {"ignoreCache": True})
+        _wait_until(
+            cdp,
+            "document.body && (document.body.innerText.includes('04:00') || document.body.innerText.includes('03:59') || document.body.innerText.includes('03:58'))",
+            timeout=12.0,
+            desc="Push-To-Approve UI initial 04:00 range countdown",
+        )
+        # Wait 2.5s then reload /login again -> countdown MUST stay <= 03:58 (never reset back to 04:00)
+        time.sleep(2.5)
+        cdp.call("Page.reload", {"ignoreCache": True})
+        _wait_until(
+            cdp,
+            "document.body && document.body.innerText.includes('Waiting for Phone Approval') && /03:[0-5][0-8]/.test(document.body.innerText)",
+            timeout=12.0,
+            desc="Push-To-Approve countdown preserved across /login refresh",
+        )
 
         # Open mobile approval page in the tab holding our registered Virtual Authenticator passkey
-        # and tap "Yes, it's me" to complete the real WebAuthn assertion ceremony!
         cdp.call("Page.navigate", {"url": f"{localhost_web_url}{approval_rel}"})
         _wait_until(
             cdp,
@@ -552,36 +574,40 @@ def main() -> int:
             timeout=12.0,
             desc="Approve button on /approve-login",
         )
+        # Verify mobile countdown is synchronized to backend (already <= 03:58) and does NOT reset to 04:00 on refresh
+        _wait_until(
+            cdp,
+            "document.body && /03:[0-5][0-8]/.test(document.body.innerText) && !document.body.innerText.includes('04:00')",
+            timeout=10.0,
+            desc="Synchronized <04:00 countdown on /approve-login",
+        )
+        cdp.call("Page.reload", {"ignoreCache": True})
+        _wait_until(
+            cdp,
+            "document.body && Array.from(document.querySelectorAll('button')).some(b => b.innerText.includes(\"Yes, it's me\")) && !document.body.innerText.includes('04:00')",
+            timeout=12.0,
+            desc="Countdown does not reset on /approve-login refresh",
+        )
         cdp.eval_js(
             "Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes(\"Yes, it's me\")).click()"
         )
         _wait_until(
             cdp,
-            "document.body.innerText.includes('Login Approved') || document.body.innerText.includes('Authorized')",
+            "document.body && (document.body.innerText.includes('Login Approved') || document.body.innerText.includes('Authorized'))",
             timeout=12.0,
             desc="Push-login WebAuthn passkey assertion success",
         )
 
-        # Return to desktop /login and complete Push-login session via Next.js proxy
+        # Return to desktop /login: restored push_waiting state automatically polls AUTHENTICATED,
+        # finalizes the HttpOnly sentinel_session cookie, clears sessionStorage, and redirects!
         cdp.call("Page.navigate", {"url": f"{localhost_web_url}/login?next=%2Furl-scanner"})
         _wait_until(
             cdp,
-            "window.location.pathname === '/login' && window.location.search.includes('next=')",
-            timeout=12.0,
-            desc="Return to /login?next=%2Furl-scanner",
+            "window.location.pathname === '/onboarding' || window.location.pathname === '/url-scanner'",
+            timeout=15.0,
+            desc="Push-To-Approve auto-completion and redirect",
         )
-        comp_status = cdp.eval_js(
-            f"""(async () => {{
-                const r = await fetch('/api/auth/push-login/complete', {{
-                    method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json' }},
-                    credentials: 'include',
-                    body: JSON.stringify({{ transactionId: {json.dumps(ptx_id)} }}),
-                }});
-                return r.status;
-            }})()"""
-        )
-        assert comp_status == 200
+        assert not cdp.eval_js("sessionStorage.getItem('sentinel_pending_push_tx')")
 
         # Navigate directly to /url-scanner & /settings (no Supabase session exists in Push-To-Approve!)
         cdp.call("Page.navigate", {"url": f"{localhost_web_url}/url-scanner"})
@@ -616,10 +642,12 @@ def main() -> int:
             desc="Session survives backend restart",
         )
 
-        # Stop backend temporarily -> must NOT delete cookie or redirect to /login!
+        # Stop backend temporarily and wait for short-lived 10s middleware isolate cache to expire ->
+        # must NOT delete cookie or redirect to /login!
         backend_proc.terminate()
         backend_proc.wait(timeout=10)
         backend_proc = None
+        time.sleep(10.5)
 
         cdp.call("Page.navigate", {"url": f"{localhost_web_url}/settings"})
         _wait_until(

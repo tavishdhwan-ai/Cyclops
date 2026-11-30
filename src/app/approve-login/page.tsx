@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, Suspense, useCallback } from 'react';
+import React, { useState, useEffect, Suspense, useCallback, useRef } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import {
   Shield,
@@ -27,7 +27,13 @@ interface PushLoginDetails {
   requestTime: string;
   state: string;
   expiresAt: number;
+  serverTime?: number;
   secondsRemaining: number;
+}
+
+function computeRemainingSeconds(expiresAt: number, clockOffsetSec: number): number {
+  const syncedNowSec = Date.now() / 1000 + clockOffsetSec;
+  return Math.max(0, Math.ceil(expiresAt - syncedNowSec));
 }
 
 function ApproveLoginContent() {
@@ -40,13 +46,15 @@ function ApproveLoginContent() {
   const [isLoading, setIsLoading] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
   const [details, setDetails] = useState<PushLoginDetails | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const clockOffsetSecRef = useRef<number>(0);
 
   // States: 'initial' | 'prompting_biometrics' | 'approved' | 'rejected' | 'expired'
   const [viewState, setViewState] = useState<'initial' | 'prompting_biometrics' | 'approved' | 'rejected' | 'expired'>('initial');
 
-  // Load transaction details on mount
+  // Load transaction details on mount (uses authoritative backend expiration without extending it on refresh)
   useEffect(() => {
     if (!tx || !tok) {
       setErrorMessage('Missing transaction ID or authorization token. Please open the link directly from your push notification.');
@@ -58,7 +66,10 @@ function ApproveLoginContent() {
 
     async function fetchDetails() {
       try {
-        const res = await fetch(`/api/auth/push-login/details?tx=${encodeURIComponent(tx)}&tok=${encodeURIComponent(tok)}`);
+        const res = await fetch(
+          `/api/auth/push-login/details?tx=${encodeURIComponent(tx)}&tok=${encodeURIComponent(tok)}`,
+          { cache: 'no-store' }
+        );
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           throw new Error(err.detail || 'Failed to load login request details.');
@@ -67,13 +78,31 @@ function ApproveLoginContent() {
         if (!isMounted) return;
 
         setDetails(data);
-        setSecondsLeft(data.secondsRemaining || 120);
+
+        if (typeof data.serverTime === 'number') {
+          clockOffsetSecRef.current = data.serverTime - Date.now() / 1000;
+        } else if (typeof data.expiresAt === 'number' && typeof data.secondsRemaining === 'number') {
+          clockOffsetSecRef.current = data.expiresAt - data.secondsRemaining - Date.now() / 1000;
+        }
+
+        const authExpiresAt = typeof data.expiresAt === 'number' ? data.expiresAt : null;
+        setExpiresAt(authExpiresAt);
+
+        const initialSeconds =
+          data.state === 'EXPIRED'
+            ? 0
+            : authExpiresAt !== null
+            ? computeRemainingSeconds(authExpiresAt, clockOffsetSecRef.current)
+            : typeof data.secondsRemaining === 'number'
+            ? data.secondsRemaining
+            : 240;
+        setSecondsLeft(initialSeconds);
 
         if (data.state === 'REJECTED') {
           setViewState('rejected');
         } else if (data.state === 'AUTHENTICATED' || data.state === 'COMPLETED') {
           setViewState('approved');
-        } else if (data.state === 'EXPIRED') {
+        } else if (data.state === 'EXPIRED' || initialSeconds <= 0) {
           setViewState('expired');
         }
       } catch (err: any) {
@@ -91,32 +120,41 @@ function ApproveLoginContent() {
     };
   }, [tx, tok]);
 
-  // Expiration countdown
+  // Expiration countdown synchronized directly against authoritative backend expiresAt timestamp
   useEffect(() => {
-    if (secondsLeft === null || secondsLeft <= 0 || viewState === 'approved' || viewState === 'rejected') {
-      if (secondsLeft === 0 && viewState === 'initial') {
-        setViewState('expired');
-      }
+    if (
+      expiresAt === null ||
+      viewState === 'approved' ||
+      viewState === 'rejected' ||
+      viewState === 'expired'
+    ) {
       return;
     }
 
-    const interval = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev === null || prev <= 1) {
-          clearInterval(interval);
-          setViewState('expired');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const syncTick = () => {
+      const remaining = computeRemainingSeconds(expiresAt, clockOffsetSecRef.current);
+      setSecondsLeft(remaining);
+      // Do NOT cancel an in-flight WebAuthn ceremony/server submission while prompting_biometrics;
+      // the server authoritatively confirms whether verification completed before expiry.
+      if (remaining <= 0 && viewState === 'initial') {
+        setViewState('expired');
+      }
+    };
 
+    syncTick();
+    const interval = setInterval(syncTick, 500);
     return () => clearInterval(interval);
-  }, [secondsLeft, viewState]);
+  }, [expiresAt, viewState]);
 
   // Action: "Yes, it's me" -> Trigger approval intent and Passkey assertion
   const handleApprove = useCallback(async () => {
-    if (!tx || !tok || isProcessing) return;
+    if (!tx || !tok || isProcessing || viewState === 'expired' || viewState === 'approved' || viewState === 'rejected') {
+      return;
+    }
+    if (expiresAt !== null && computeRemainingSeconds(expiresAt, clockOffsetSecRef.current) <= 0) {
+      setViewState('expired');
+      return;
+    }
 
     setIsProcessing(true);
     setErrorMessage(null);
@@ -181,12 +219,19 @@ function ApproveLoginContent() {
 
       setViewState('approved');
     } catch (err: any) {
-      setErrorMessage(err.message || 'Approval and passkey authorization failed.');
-      setViewState('initial');
+      const msg = err?.message || 'Approval and passkey authorization failed.';
+      if (typeof msg === 'string' && msg.toLowerCase().includes('expired')) {
+        setErrorMessage(null);
+        setSecondsLeft(0);
+        setViewState('expired');
+      } else {
+        setErrorMessage(msg);
+        setViewState('initial');
+      }
     } finally {
       setIsProcessing(false);
     }
-  }, [tx, tok, isProcessing]);
+  }, [tx, tok, isProcessing, viewState, expiresAt]);
 
   // Action: "No, it's not me" -> Reject and protect account
   const handleReject = useCallback(async () => {
@@ -215,12 +260,12 @@ function ApproveLoginContent() {
     }
   }, [tx, tok, isProcessing]);
 
-  // Format seconds countdown
+  // Format seconds countdown as zero-padded MM:SS (e.g., 04:00 -> 00:00)
   const formatTimer = (sec: number | null) => {
-    if (sec === null || sec < 0) return '0:00';
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${s < 10 ? '0' : ''}${s}`;
+    if (sec === null || sec < 0) return '00:00';
+    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+    const s = String(sec % 60).padStart(2, '0');
+    return `${m}:${s}`;
   };
 
   return (
@@ -307,7 +352,7 @@ function ApproveLoginContent() {
             <div>
               <h2 className="text-lg font-bold text-white">Request Expired</h2>
               <p className="text-sm text-slate-300 mt-1.5 leading-relaxed">
-                For security, login authorization requests expire after 2 minutes. Please initiate a new login on your computer.
+                For security, login authorization requests expire after 4 minutes. Please initiate a new login on your computer.
               </p>
             </div>
           </div>

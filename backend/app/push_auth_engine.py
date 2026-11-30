@@ -6,6 +6,7 @@ Enforces server-side state machine, rate limiting, anti-enumeration, and cryptog
 """
 import os
 import re
+import math
 import time
 import hashlib
 import secrets
@@ -27,6 +28,7 @@ from app.webauthn import (
 from app.auth import issue_cyclops_session_jwt
 
 APP_PUBLIC_URL = os.getenv("APP_PUBLIC_URL", "https://cyclops-chi.vercel.app")
+PUSH_AUTH_TIMEOUT_SECONDS = 240.0  # 4 minutes authoritatively enforced across desktop & mobile
 
 # Push Login State Constants
 STATE_PENDING_APPROVAL = "PENDING_APPROVAL"
@@ -131,7 +133,7 @@ def start_push_login_transaction(
     - Validates and normalizes phone number.
     - Rate limits by IP and Phone.
     - Finds account and checks active passkey and push devices.
-    - Generates 2-minute transaction and mobile approval token.
+    - Generates 4-minute transaction and mobile approval token.
     - Dispatches Web Push notification to registered device(s).
     - Protects against account enumeration.
     """
@@ -144,7 +146,7 @@ def start_push_login_transaction(
 
     browser_name, os_name = parse_device_user_agent(user_agent)
     now = time.time()
-    expires_at = now + 120.0  # 2 minute expiry
+    expires_at = now + PUSH_AUTH_TIMEOUT_SECONDS  # 4 minute expiry
 
     # Look up the phone number against verified phone numbers associated with registered SentinelAI accounts
     user = database.get_user_by_phone(normalized_phone)
@@ -244,6 +246,8 @@ def start_push_login_transaction(
         "success": True,
         "transactionId": tx_id,
         "expiresAt": expires_at,
+        "serverTime": now,
+        "secondsRemaining": int(PUSH_AUTH_TIMEOUT_SECONDS),
         "state": STATE_PENDING_APPROVAL,
         "pushSentCount": push_sent,
         "isConfiguredForPush": bool(push_subs),
@@ -270,15 +274,23 @@ def get_push_transaction_status(transaction_id: str) -> Dict[str, Any]:
         }
 
     now = time.time()
-    if tx["state"] in (STATE_PENDING_APPROVAL, STATE_AWAITING_PASSKEY) and tx["expiresAt"] < now:
+    if tx["state"] in (STATE_PENDING_APPROVAL, STATE_AWAITING_PASSKEY) and tx["expiresAt"] <= now:
         database.update_push_login_transaction_state(transaction_id, STATE_EXPIRED)
         tx["state"] = STATE_EXPIRED
+
+    seconds_remaining = (
+        0
+        if tx["state"] in (STATE_EXPIRED, STATE_REJECTED, STATE_FAILED)
+        else max(0, int(math.ceil(tx["expiresAt"] - now)))
+    )
 
     return {
         "exists": True,
         "transactionId": transaction_id,
         "state": tx["state"],
         "expiresAt": tx["expiresAt"],
+        "serverTime": now,
+        "secondsRemaining": seconds_remaining,
         "authenticated": tx["state"] in (STATE_AUTHENTICATED, STATE_COMPLETED),
         "rejected": tx["state"] == STATE_REJECTED,
         "isExpired": tx["state"] == STATE_EXPIRED,
@@ -299,9 +311,15 @@ def get_push_transaction_details(transaction_id: str, mobile_token: str) -> Dict
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid mobile authorization token.")
 
     now = time.time()
-    if tx["expiresAt"] < now and tx["state"] in (STATE_PENDING_APPROVAL, STATE_AWAITING_PASSKEY):
+    if tx["expiresAt"] <= now and tx["state"] in (STATE_PENDING_APPROVAL, STATE_AWAITING_PASSKEY):
         database.update_push_login_transaction_state(transaction_id, STATE_EXPIRED)
         tx["state"] = STATE_EXPIRED
+
+    seconds_remaining = (
+        0
+        if tx["state"] in (STATE_EXPIRED, STATE_REJECTED, STATE_FAILED)
+        else max(0, int(math.ceil(tx["expiresAt"] - now)))
+    )
 
     return {
         "transactionId": tx["transactionId"],
@@ -311,6 +329,8 @@ def get_push_transaction_details(transaction_id: str, mobile_token: str) -> Dict
         "ipAddress": tx["ipAddress"] or "Secure IP",
         "requestTime": tx["createdAt"],
         "expiresAt": tx["expiresAt"],
+        "serverTime": now,
+        "secondsRemaining": seconds_remaining,
     }
 
 
@@ -396,7 +416,7 @@ def approve_push_login(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid authorization token.")
 
     now = time.time()
-    if tx["expiresAt"] < now:
+    if tx["expiresAt"] <= now:
         database.update_push_login_transaction_state(transaction_id, STATE_EXPIRED)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Login request has expired.")
 
@@ -414,10 +434,12 @@ def approve_push_login(
             detail="No active passkey credentials registered for this account.",
         )
 
-    # Generate WebAuthn options with production RP ID
+    # Generate WebAuthn options synced with remaining authorization window (up to 4 minutes)
+    remaining_ms = max(15000, min(int(PUSH_AUTH_TIMEOUT_SECONDS * 1000), int((tx["expiresAt"] - now) * 1000)))
     auth_options = create_authentication_options(
         registered_credentials=passkeys,
         rp_id=WEBAUTHN_RP_ID,
+        timeout=remaining_ms,
     )
 
     # Transition state to AWAITING_PASSKEY and save challenge
@@ -479,7 +501,7 @@ def verify_push_login_passkey(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid authorization token.")
 
     now = time.time()
-    if tx["expiresAt"] < now:
+    if tx["expiresAt"] <= now:
         database.update_push_login_transaction_state(transaction_id, STATE_EXPIRED)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Login request has expired.")
 
@@ -607,7 +629,7 @@ def finalize_push_login_session(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found.")
 
     now = time.time()
-    if tx["expiresAt"] < now:
+    if tx["expiresAt"] <= now:
         database.update_push_login_transaction_state(transaction_id, STATE_EXPIRED)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Transaction expired.")
 

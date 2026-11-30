@@ -6,6 +6,7 @@ Gate 2: WhatsApp Single-Use Mobile Challenge & WebAuthn Platform Biometrics
 Cross-Device Synchronization & Atomic Challenge Consumption.
 """
 import os
+import math
 import time
 import uuid
 import hashlib
@@ -993,7 +994,8 @@ def get_transaction_status(transaction_id: str) -> Dict[str, Any]:
         if not tx:
             return {"exists": False, "state": STATE_EXPIRED}
 
-        if tx["expiresAt"] < time.time():
+        now = time.time()
+        if tx["expiresAt"] <= now:
             tx["state"] = STATE_EXPIRED
 
         return {
@@ -1012,6 +1014,12 @@ def get_transaction_status(transaction_id: str) -> Dict[str, Any]:
             "userAgent": tx.get("userAgent"),
             "createdAt": tx.get("createdAt"),
             "expiresAt": tx["expiresAt"],
+            "serverTime": now,
+            "secondsRemaining": (
+                0
+                if tx["state"] in (STATE_EXPIRED, STATE_REVOKED, STATE_FAILED)
+                else max(0, int(math.ceil(tx["expiresAt"] - now)))
+            ),
         }
 
 

@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
 from fastapi import Header, HTTPException, status
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import jwt
 from jwt import PyJWKClient
@@ -417,8 +418,10 @@ async def get_verified_two_channel_session(
     - Non-revocation in memory and PostgreSQL/SQLite `auth_sessions`
     - Completion of Gate 1 (email) and Gate 2 (mobile + biometric WebAuthn)
     """
+    t_start = time.perf_counter()
     raw_token = _extract_bearer_token(authorization)
     claims = decode_cyclops_two_channel_token(raw_token)
+    jwt_ms = (time.perf_counter() - t_start) * 1000.0
 
     user_id = str(claims.get("sub") or "").strip()
     session_id = str(claims.get("session_id") or "").strip()
@@ -446,19 +449,31 @@ async def get_verified_two_channel_session(
             logger.warning("Two-channel session check failed: reason=in_memory_session_revoked")
             raise _auth_401("Cyclops session has been revoked.", "revoked_session")
 
-    # Verify authoritative DB auth_sessions record
+    # Verify authoritative DB auth_sessions record without blocking the asyncio event loop
+    t_db_start = time.perf_counter()
     try:
-        tx = database.load_transaction(transaction_id)
+        tx = await run_in_threadpool(database.load_transaction, transaction_id)
     except Exception as db_exc:
+        db_ms = (time.perf_counter() - t_db_start) * 1000.0
         logger.error(
-            "Two-channel session check blocked by database error: err_type=%s",
+            "Two-channel session check blocked by database error: err_type=%s jwt_ms=%.1f db_ms=%.1f",
             type(db_exc).__name__,
+            jwt_ms,
+            db_ms,
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Session verification service is temporarily unavailable. Please try again shortly.",
             headers={SESSION_REASON_HEADER: "database_unavailable"},
         )
+    db_ms = (time.perf_counter() - t_db_start) * 1000.0
+    total_ms = (time.perf_counter() - t_start) * 1000.0
+    logger.info(
+        "Two-channel session verified: jwt_ms=%.1f db_tx_ms=%.1f total_ms=%.1f",
+        jwt_ms,
+        db_ms,
+        total_ms,
+    )
 
     if not tx:
         logger.warning(

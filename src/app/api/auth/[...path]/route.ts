@@ -47,13 +47,28 @@ async function forwardRequest(request: NextRequest, pathParts: string[]) {
   }
 
   try {
-    const backendRes = await fetch(targetUrl.toString(), {
-      method: request.method,
-      headers,
-      body,
-      cache: 'no-store',
-      signal: AbortSignal.timeout(25000),
-    });
+    let backendRes: Response;
+    try {
+      backendRes = await fetch(targetUrl.toString(), {
+        method: request.method,
+        headers,
+        body,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(25000),
+      });
+    } catch (firstErr) {
+      // Retry idempotent GET once on transient keep-alive socket reset (e.g., ECONNRESET)
+      if (request.method === 'GET') {
+        backendRes = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          signal: AbortSignal.timeout(25000),
+        });
+      } else {
+        throw firstErr;
+      }
+    }
 
     const responseData = await backendRes.text();
     let json: Record<string, unknown> | null = null;
