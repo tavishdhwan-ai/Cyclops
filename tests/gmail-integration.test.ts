@@ -49,14 +49,16 @@ assert(
 );
 console.log('✓ Proxy route CSRF, cookie precedence, and allowlist checks passed');
 
-// Test 3: Verify Settings Connected Accounts UI & privacy disclosures
-console.log('Test 3: Verify ConnectedAccountsSection UI, states, and privacy disclosures');
+// Test 3: Verify Settings Connected Accounts UI, /privacy page & Limited Use disclosures
+console.log('Test 3: Verify ConnectedAccountsSection UI, /privacy page, and privacy disclosures');
 const sectionCode = readRepoFile('src/components/settings/ConnectedAccountsSection.tsx');
-assert(sectionCode.includes('gmail.readonly'), 'UI must clearly disclose gmail.readonly read-only scope');
+assert(sectionCode.includes('gmail.metadata'), 'UI must clearly disclose gmail.metadata least-privilege scope');
+assert(!sectionCode.includes('https://www.googleapis.com/auth/gmail.readonly'), 'UI must not request legacy gmail.readonly scope');
 assert(
   sectionCode.includes('cannot send, delete, or modify'),
   'UI must explain Cyclops cannot send, delete, or modify emails'
 );
+assert(sectionCode.includes('href="/privacy"'), 'ConnectedAccountsSection must link to /privacy');
 assert(sectionCode.includes('Connect Gmail'), 'UI must include Connect Gmail action');
 assert(sectionCode.includes('Verify Connection'), 'UI must include Verify Connection action');
 assert(sectionCode.includes('Disconnect Gmail'), 'UI must include Disconnect Gmail action');
@@ -66,7 +68,19 @@ assert(
   sectionCode.includes('res.status >= 500'),
   'UI must distinguish 5xx backend/database errors from 401 biometric session errors'
 );
-console.log('✓ ConnectedAccountsSection UI & privacy disclosure checks passed');
+
+const privacyPage = readRepoFile('src/app/privacy/page.tsx');
+assert(
+  privacyPage.includes('Google API Services User Data Policy') && privacyPage.includes('Limited Use requirements'),
+  '/privacy must include Google affirmative Limited Use compliance statement'
+);
+assert(privacyPage.includes('https://www.googleapis.com/auth/gmail.metadata'), '/privacy must disclose gmail.metadata scope');
+assert(privacyPage.includes('Vercel') && privacyPage.includes('Render') && privacyPage.includes('Supabase PostgreSQL'), '/privacy must disclose hosting providers');
+assert(privacyPage.includes('not individually') || privacyPage.includes('not individually application-encrypted'), '/privacy must accurately clarify structured columns vs encrypted_metadata');
+
+const loginPage = readRepoFile('src/app/login/page.tsx');
+assert(loginPage.includes('href="/privacy"'), 'Login & Signup form must link to /privacy');
+console.log('✓ ConnectedAccountsSection UI & /privacy disclosure checks passed');
 
 // Test 4: Verify Settings page integrates Connected Accounts tab cleanly
 console.log('Test 4: Verify Settings page integrates Connected Accounts tab');

@@ -1624,7 +1624,7 @@ def delete_user_account(user_id: str) -> bool:
 # ==============================================================================
 
 def _pg_row_to_gmail_connection(r: Dict[str, Any]) -> Dict[str, Any]:
-    scopes = r.get("granted_scopes") or ["https://www.googleapis.com/auth/gmail.readonly"]
+    scopes = r.get("granted_scopes") or ["https://www.googleapis.com/auth/gmail.metadata"]
     if isinstance(scopes, str):
         try:
             scopes = json.loads(scopes)
@@ -1670,7 +1670,7 @@ def save_gmail_oauth_transaction(tx_data: Dict[str, Any]) -> None:
         tx_data["sessionId"],
         tx_data["codeVerifierEncrypted"],
         tx_data["redirectUri"],
-        tx_data.get("requestedScope", "https://www.googleapis.com/auth/gmail.readonly"),
+        tx_data.get("requestedScope", "https://www.googleapis.com/auth/gmail.metadata"),
         tx_data.get("actionType", "connect"),
         exp_dt,
         consumed_dt,
@@ -1804,7 +1804,7 @@ def save_gmail_connection(conn_data: Dict[str, Any]) -> Dict[str, Any]:
     refresh_issued_dt = _ts_to_dt(conn_data.get("refreshTokenIssuedAt", now))
     refresh_est_dt = _ts_to_dt(conn_data.get("refreshTokenExpiresEstimateAt"))
     created_dt = _ts_to_dt(conn_data.get("createdAt", now))
-    scopes = list(conn_data.get("grantedScopes", ["https://www.googleapis.com/auth/gmail.readonly"]))
+    scopes = list(conn_data.get("grantedScopes", ["https://www.googleapis.com/auth/gmail.metadata"]))
 
     query = """
     INSERT INTO public.gmail_connections (

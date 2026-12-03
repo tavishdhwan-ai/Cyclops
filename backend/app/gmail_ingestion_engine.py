@@ -25,6 +25,7 @@ from fastapi import status
 from starlette.concurrency import run_in_threadpool
 
 from app import database
+from app import gmail_service
 from app import gmail_ingestion_db
 from app.gmail_service import (
     CyclopsSessionContext,
@@ -47,7 +48,7 @@ logger = logging.getLogger("sentinel.gmail.ingestion")
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 CONSENT_VERSION = "v1.0-metadata-only"
-APPROVED_SCOPE = "gmail.readonly:metadata-only"
+APPROVED_SCOPE = "gmail.metadata:metadata-only"
 
 DISCOVERY_PAGE_SIZE = min(100, max(10, int(os.getenv("GMAIL_INGESTION_DISCOVERY_PAGE_SIZE", "100"))))
 PROCESSING_BATCH_SIZE = min(50, max(1, int(os.getenv("GMAIL_INGESTION_BATCH_SIZE", "20"))))
@@ -178,13 +179,17 @@ def get_ingestion_status(user_ctx: CyclopsSessionContext) -> Dict[str, Any]:
     feature_enabled = is_ingestion_feature_enabled()
     conn = database.get_gmail_connection(user_ctx.user_id)
 
-    if not conn:
+    if not conn or not gmail_service.is_connection_scope_metadata_only(conn):
         return {
             "enabled": feature_enabled,
             "configured": enc_ok,
             "configIssue": enc_err,
             "allowlisted": False,
-            "allowlistReason": "Connect a Gmail account first.",
+            "allowlistReason": (
+                "Disconnect and reconnect Gmail with gmail.metadata permissions before starting mailbox analysis."
+                if conn
+                else "Connect a Gmail account first."
+            ),
             "connected": False,
             "consent": None,
             "job": None,
@@ -255,6 +260,19 @@ def record_or_withdraw_consent(
             http_status=status.HTTP_400_BAD_REQUEST,
         )
 
+    if not gmail_service.is_connection_scope_metadata_only(conn):
+        gmail_service.invalidate_gmail_access_and_mark_reauth(
+            user_ctx,
+            reason="scope_upgrade_required",
+            error_code="legacy_scope_rejected",
+        )
+        raise GmailIntegrationError(
+            "reauth_required",
+            "This Gmail connection uses legacy permissions. Please disconnect and reconnect with gmail.metadata.",
+            http_status=status.HTTP_401_UNAUTHORIZED,
+            reauth_required=True,
+        )
+
     enc_ok, enc_err = validate_metadata_encryption_configured()
     if not enc_ok:
         raise GmailIntegrationError(
@@ -317,6 +335,18 @@ def _require_ready_for_ingestion(user_ctx: CyclopsSessionContext) -> Tuple[Dict[
             http_status=status.HTTP_401_UNAUTHORIZED,
             reauth_required=True,
         )
+    if not gmail_service.is_connection_scope_metadata_only(conn):
+        gmail_service.invalidate_gmail_access_and_mark_reauth(
+            user_ctx,
+            reason="scope_upgrade_required",
+            error_code="legacy_scope_rejected",
+        )
+        raise GmailIntegrationError(
+            "reauth_required",
+            "This Gmail connection uses legacy permissions. Please disconnect and reconnect with gmail.metadata.",
+            http_status=status.HTTP_401_UNAUTHORIZED,
+            reauth_required=True,
+        )
 
     allow_ok, allow_reason = _check_allowlist(conn["gmailAddress"])
     if not allow_ok:
@@ -327,7 +357,12 @@ def _require_ready_for_ingestion(user_ctx: CyclopsSessionContext) -> Tuple[Dict[
         )
 
     consent = gmail_ingestion_db.get_consent(user_ctx.user_id, conn["id"])
-    if not consent or not consent.get("isActive") or consent.get("withdrawnAt") is not None:
+    if (
+        not consent
+        or not consent.get("isActive")
+        or consent.get("withdrawnAt") is not None
+        or consent.get("approvedScope") != APPROVED_SCOPE
+    ):
         raise GmailIntegrationError(
             "consent_required",
             "Explicit mailbox metadata analysis consent is required (or was withdrawn).",

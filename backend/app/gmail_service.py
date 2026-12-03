@@ -48,7 +48,8 @@ GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 GMAIL_PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
 GOOGLE_ACCOUNT_PERMISSIONS_URL = "https://myaccount.google.com/permissions"
 
-GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GMAIL_METADATA_SCOPE = "https://www.googleapis.com/auth/gmail.metadata"
+LEGACY_GMAIL_METADATA_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 OAUTH_STATE_TTL_SECONDS = 600  # 10 minutes
 TESTING_REFRESH_TTL_ESTIMATE_SECONDS = 7 * 86400  # 7 days in Google Testing mode
 ACCESS_TOKEN_REFRESH_MARGIN_SECONDS = 60
@@ -307,11 +308,19 @@ async def _best_effort_revoke_google_token(token: str) -> bool:
         return False
 
 
+def is_connection_scope_metadata_only(conn: Optional[Dict[str, Any]]) -> bool:
+    """Returns True strictly when the stored connection holds only gmail.metadata."""
+    if not conn:
+        return False
+    scopes = [str(s).strip() for s in (conn.get("grantedScopes") or []) if str(s).strip()]
+    return set(scopes) == {GMAIL_METADATA_SCOPE}
+
+
 def _validate_granted_scopes(raw_scope: Optional[str]) -> Tuple[bool, str, list[str]]:
     """
-    Verifies granted permissions match `gmail.readonly` cleanly:
-    - Rejects missing gmail.readonly scope (insufficient)
-    - Rejects any scope outside gmail.readonly (excessive)
+    Verifies granted permissions match `gmail.metadata` cleanly:
+    - Rejects missing gmail.metadata scope (insufficient)
+    - Rejects any scope outside gmail.metadata (including legacy gmail.readonly)
     """
     if not raw_scope or not isinstance(raw_scope, str):
         return False, "missing_permissions", []
@@ -319,14 +328,14 @@ def _validate_granted_scopes(raw_scope: Optional[str]) -> Tuple[bool, str, list[
     scopes = [s.strip() for s in raw_scope.split() if s.strip()]
     scope_set = set(scopes)
 
-    if GMAIL_READONLY_SCOPE not in scope_set:
+    if GMAIL_METADATA_SCOPE not in scope_set:
         return False, "missing_permissions", scopes
 
-    unexpected = scope_set - {GMAIL_READONLY_SCOPE}
+    unexpected = scope_set - {GMAIL_METADATA_SCOPE}
     if unexpected:
         return False, "excessive_permissions", scopes
 
-    return True, "ok", [GMAIL_READONLY_SCOPE]
+    return True, "ok", [GMAIL_METADATA_SCOPE]
 
 
 async def _fetch_gmail_profile_email(access_token: str) -> Tuple[Optional[str], int, Optional[str]]:
@@ -390,17 +399,25 @@ def get_gmail_connection_status(user_ctx: CyclopsSessionContext) -> Dict[str, An
             "testingModeNotice": "Google OAuth app is currently in Testing mode; authorisations may expire after 7 days.",
         }
 
+    scope_valid = is_connection_scope_metadata_only(conn)
+    reauth_required = bool(conn["reauthRequired"]) or not scope_valid
+    reauth_reason = conn["reauthReason"]
+    conn_status = conn["status"]
+    if not scope_valid:
+        reauth_reason = "scope_upgrade_required"
+        conn_status = "reauth_required"
+
     return {
         "configured": cfg_status["configured"],
         "configIssue": cfg_status["reason"],
-        "connected": conn["status"] == "connected" and not conn["reauthRequired"],
-        "status": conn["status"],
+        "connected": conn_status == "connected" and not reauth_required,
+        "status": conn_status,
         "gmailAddress": conn["gmailAddress"],
         "grantedScopes": conn["grantedScopes"],
         "connectedAt": conn["connectedAt"],
         "lastVerifiedAt": conn["lastVerifiedAt"],
-        "reauthRequired": conn["reauthRequired"],
-        "reauthReason": conn["reauthReason"],
+        "reauthRequired": reauth_required,
+        "reauthReason": reauth_reason,
         "accessTokenExpiresAt": conn["accessTokenExpiresAt"],
         "refreshTokenIssuedAt": conn["refreshTokenIssuedAt"],
         "refreshTokenExpiresEstimateAt": conn["refreshTokenExpiresEstimateAt"],
@@ -469,7 +486,7 @@ def start_gmail_oauth(
         "sessionId": user_ctx.session_id,
         "codeVerifierEncrypted": verifier_encrypted,
         "redirectUri": cfg.redirect_uri,
-        "requestedScope": GMAIL_READONLY_SCOPE,
+        "requestedScope": GMAIL_METADATA_SCOPE,
         "actionType": action,
         "expiresAt": now + OAUTH_STATE_TTL_SECONDS,
         "consumedAt": None,
@@ -481,7 +498,7 @@ def start_gmail_oauth(
         "client_id": cfg.client_id,
         "redirect_uri": cfg.redirect_uri,
         "response_type": "code",
-        "scope": GMAIL_READONLY_SCOPE,
+        "scope": GMAIL_METADATA_SCOPE,
         "access_type": "offline",
         "prompt": "consent",
         "include_granted_scopes": "false",
@@ -495,7 +512,7 @@ def start_gmail_oauth(
         user_id=user_ctx.user_id,
         event_type="GMAIL_OAUTH_STARTED",
         audit_status="SUCCESS",
-        details={"action": action, "scope": GMAIL_READONLY_SCOPE},
+        details={"action": action, "scope": GMAIL_METADATA_SCOPE},
         tx_id=user_ctx.transaction_id,
         ip_address=ip_address,
         user_agent=user_agent,
@@ -757,7 +774,7 @@ async def process_gmail_oauth_callback(
         details={
             "gmail_address": gmail_address,
             "action": oauth_tx["actionType"],
-            "scope": GMAIL_READONLY_SCOPE,
+            "scope": GMAIL_METADATA_SCOPE,
         },
         tx_id=user_ctx.transaction_id,
         ip_address=ip_address,
@@ -936,6 +953,19 @@ async def get_valid_access_token_and_connection(
                 reauth_required=True,
             )
 
+        if not is_connection_scope_metadata_only(conn):
+            invalidate_gmail_access_and_mark_reauth(
+                user_ctx,
+                reason="scope_upgrade_required",
+                error_code="legacy_scope_rejected",
+            )
+            raise GmailIntegrationError(
+                "reauth_required",
+                "This Gmail connection uses legacy permissions. Please disconnect and reconnect with gmail.metadata.",
+                http_status=status.HTTP_401_UNAUTHORIZED,
+                reauth_required=True,
+            )
+
         if force_refresh:
             _evict_cached_access_token(user_ctx.user_id)
 
@@ -1001,6 +1031,19 @@ async def verify_gmail_connection(
             raise GmailIntegrationError(
                 "reauth_required",
                 "Gmail authorisation has expired or been revoked. Please reconnect Gmail.",
+                http_status=status.HTTP_401_UNAUTHORIZED,
+                reauth_required=True,
+            )
+
+        if not is_connection_scope_metadata_only(conn):
+            invalidate_gmail_access_and_mark_reauth(
+                user_ctx,
+                reason="scope_upgrade_required",
+                error_code="legacy_scope_rejected",
+            )
+            raise GmailIntegrationError(
+                "reauth_required",
+                "This Gmail connection uses legacy permissions. Please disconnect and reconnect with gmail.metadata.",
                 http_status=status.HTTP_401_UNAUTHORIZED,
                 reauth_required=True,
             )

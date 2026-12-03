@@ -250,7 +250,7 @@ def test_oauth_start_generates_pkce_state_and_enforces_consent():
     assert qs["client_id"] == [TEST_CLIENT_ID]
     assert qs["redirect_uri"] == [TEST_REDIRECT_URI]
     assert qs["response_type"] == ["code"]
-    assert qs["scope"] == ["https://www.googleapis.com/auth/gmail.readonly"]
+    assert qs["scope"] == ["https://www.googleapis.com/auth/gmail.metadata"]
     assert qs["access_type"] == ["offline"]
     assert qs["prompt"] == ["consent"]
     assert qs["include_granted_scopes"] == ["false"]
@@ -286,7 +286,7 @@ def test_successful_gmail_oauth_callback_persistence_and_pkce_verification():
                 "access_token": "ya29.test_access_token",
                 "refresh_token": "1//0g_real_mock_refresh_token",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+                "scope": "https://www.googleapis.com/auth/gmail.metadata",
                 "token_type": "Bearer",
             },
         )
@@ -497,7 +497,7 @@ def test_denied_consent_scope_checks_missing_refresh_and_failed_token_exchange()
                 "access_token": "ya29.excess",
                 "refresh_token": "1//refresh_excess",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+                "scope": "https://www.googleapis.com/auth/gmail.metadata https://www.googleapis.com/auth/gmail.send",
             },
         )
 
@@ -519,7 +519,7 @@ def test_denied_consent_scope_checks_missing_refresh_and_failed_token_exchange()
             json={
                 "access_token": "ya29.only_access",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+                "scope": "https://www.googleapis.com/auth/gmail.metadata",
             },
         )
 
@@ -562,7 +562,7 @@ def test_access_token_refresh_retention_and_profile_verification():
             json={
                 "access_token": "ya29.refreshed_token",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+                "scope": "https://www.googleapis.com/auth/gmail.metadata",
             },
         )
 
@@ -740,7 +740,7 @@ def test_duplicate_connection_and_different_gmail_replacement_prevented():
                 "access_token": "ya29.other_acct",
                 "refresh_token": "1//other_ref",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+                "scope": "https://www.googleapis.com/auth/gmail.metadata",
             },
         )
 
@@ -1074,3 +1074,39 @@ def test_real_push_login_auth_engine_session_accesses_gmail(monkeypatch):
 
     with push_auth_engine._engine_lock:
         push_auth_engine._RATE_LIMITS.clear()
+
+
+def test_legacy_gmail_readonly_connection_requires_disconnect_and_reauth():
+    """Verify legacy gmail.readonly credentials cannot be silently reused as gmail.metadata."""
+    uid, _, _, token = _create_authenticated_user_session()
+    database.save_gmail_connection(
+        {
+            "userId": uid,
+            "gmailAddress": "legacy@gmail.com",
+            "encryptedRefreshToken": gmail_crypto.encrypt_secret("1//legacy_refresh", uid, "refresh_token"),
+            "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+            "status": "connected",
+            "reauthRequired": False,
+        }
+    )
+
+    # Status must report disconnected + reauthRequired with scope_upgrade_required and no-store cache headers
+    st_res = client.get("/api/integrations/gmail/status", headers=_auth_headers(token))
+    assert st_res.status_code == 200
+    assert "no-store" in st_res.headers.get("cache-control", "").lower()
+    st = st_res.json()
+    assert st["connected"] is False
+    assert st["reauthRequired"] is True
+    assert st["reauthReason"] == "scope_upgrade_required"
+
+    # Verify endpoint must reject legacy connection without calling Google
+    ver_res = client.post("/api/integrations/gmail/verify", headers=_auth_headers(token))
+    assert ver_res.status_code == 401
+    assert ver_res.json()["code"] == "reauth_required"
+    assert "no-store" in ver_res.headers.get("cache-control", "").lower()
+
+    # Safe disconnect purges legacy connection cleanly
+    with patch("app.gmail_service._best_effort_revoke_google_token", return_value=True):
+        disc_res = client.post("/api/integrations/gmail/disconnect", headers=_auth_headers(token))
+    assert disc_res.status_code == 200
+    assert database.get_gmail_connection(uid) is None

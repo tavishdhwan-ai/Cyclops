@@ -81,7 +81,7 @@ def _connect_gmail_for_user(user_id: str, gmail_address: str = "pilot.dev@gmail.
         "userId": user_id,
         "gmailAddress": gmail_address,
         "encryptedRefreshToken": enc_refresh,
-        "grantedScopes": [gmail_service.GMAIL_READONLY_SCOPE],
+        "grantedScopes": [gmail_service.GMAIL_METADATA_SCOPE],
         "status": "connected",
         "connectedAt": time.time(),
         "lastVerifiedAt": time.time(),
@@ -209,7 +209,7 @@ def test_concurrent_worker_lease_and_fenced_delayed_write_prevention():
         connection_id=conn["id"],
         gmail_address="pilot.dev@gmail.com",
         consent_version="v1.0-metadata-only",
-        approved_scope="gmail.readonly:metadata-only",
+        approved_scope="gmail.metadata:metadata-only",
         pilot_tier="developer_pilot_100",
         full_mailbox_confirmed=False,
         retention_days=30,
@@ -669,13 +669,13 @@ def test_sqlite_composite_fk_rejects_mismatched_connection_ownership(tmp_path, m
         "userId": uid_a,
         "gmailAddress": f"{uid_a}@gmail.com",
         "encryptedRefreshToken": "enc-a",
-        "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        "grantedScopes": ["https://www.googleapis.com/auth/gmail.metadata"],
     })
     conn_b_obj = database.save_gmail_connection({
         "userId": uid_b,
         "gmailAddress": f"{uid_b}@gmail.com",
         "encryptedRefreshToken": "enc-b",
-        "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        "grantedScopes": ["https://www.googleapis.com/auth/gmail.metadata"],
     })
     conn_a = conn_a_obj["id"]
     conn_b = conn_b_obj["id"]
@@ -692,7 +692,7 @@ def test_sqlite_composite_fk_rejects_mismatched_connection_ownership(tmp_path, m
                     retention_days, granted_at, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (str(uuid.uuid4()), uid_a, conn_b, f"{uid_a}@gmail.com", "v1", "gmail.readonly:metadata-only", 30, now, now, now),
+                (str(uuid.uuid4()), uid_a, conn_b, f"{uid_a}@gmail.com", "v1", "gmail.metadata:metadata-only", 30, now, now, now),
             )
 
         # Valid consent for User A
@@ -704,7 +704,7 @@ def test_sqlite_composite_fk_rejects_mismatched_connection_ownership(tmp_path, m
                 retention_days, granted_at, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (consent_a, uid_a, conn_a, f"{uid_a}@gmail.com", "v1", "gmail.readonly:metadata-only", 30, now, now, now),
+            (consent_a, uid_a, conn_a, f"{uid_a}@gmail.com", "v1", "gmail.metadata:metadata-only", 30, now, now, now),
         )
 
         # Job referencing User B's connection with User A's user_id must fail
@@ -769,3 +769,30 @@ def test_unsupported_auth_trust_status_rejected_by_db_and_sqlite_check(tmp_path,
         db_conn.rollback()
 
     assert gmail_ingestion_db.count_stored_metadata_for_connection(uid, conn["id"]) == 0
+
+
+def test_ingestion_blocks_legacy_gmail_readonly_connection():
+    """Verify legacy gmail.readonly connections cannot start ingestion or grant metadata consent."""
+    uid, _, tok = _create_authenticated_user("pilot.dev@gmail.com")
+    database.save_gmail_connection({
+        "userId": uid,
+        "gmailAddress": "pilot.dev@gmail.com",
+        "encryptedRefreshToken": gmail_service.encrypt_secret("1//legacy", user_id=uid, purpose="refresh_token"),
+        "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        "status": "connected",
+        "reauthRequired": False,
+    })
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    st = client.get("/api/integrations/gmail/ingestion/status", headers=headers)
+    assert st.status_code == 200
+    assert st.json()["connected"] is False
+    assert "no-store" in st.headers.get("cache-control", "").lower()
+
+    consent_res = client.post("/api/integrations/gmail/ingestion/consent", json={"accept": True}, headers=headers)
+    assert consent_res.status_code == 401
+    assert consent_res.json()["code"] == "reauth_required"
+
+    start_res = client.post("/api/integrations/gmail/ingestion/start", json={}, headers=headers)
+    assert start_res.status_code == 401
+    assert start_res.json()["code"] == "reauth_required"

@@ -249,7 +249,7 @@ def init_db():
                 user_id TEXT UNIQUE NOT NULL,
                 gmail_address TEXT NOT NULL,
                 encrypted_refresh_token TEXT NOT NULL,
-                granted_scopes TEXT NOT NULL DEFAULT '["https://www.googleapis.com/auth/gmail.readonly"]',
+                granted_scopes TEXT NOT NULL DEFAULT '["https://www.googleapis.com/auth/gmail.metadata"]',
                 status TEXT NOT NULL DEFAULT 'connected',
                 connected_at REAL NOT NULL,
                 last_verified_at REAL,
@@ -276,7 +276,7 @@ def init_db():
                 session_id TEXT NOT NULL,
                 code_verifier_encrypted TEXT NOT NULL,
                 redirect_uri TEXT NOT NULL,
-                requested_scope TEXT NOT NULL DEFAULT 'https://www.googleapis.com/auth/gmail.readonly',
+                requested_scope TEXT NOT NULL DEFAULT 'https://www.googleapis.com/auth/gmail.metadata',
                 action_type TEXT NOT NULL DEFAULT 'connect',
                 expires_at REAL NOT NULL,
                 consumed_at REAL,
@@ -294,7 +294,7 @@ def init_db():
                 connection_id TEXT NOT NULL,
                 gmail_address TEXT NOT NULL,
                 consent_version TEXT NOT NULL DEFAULT 'v1.0-metadata-only',
-                approved_scope TEXT NOT NULL DEFAULT 'gmail.readonly:metadata-only',
+                approved_scope TEXT NOT NULL DEFAULT 'gmail.metadata:metadata-only',
                 pilot_tier TEXT NOT NULL DEFAULT 'developer_pilot_100',
                 full_mailbox_confirmed INTEGER NOT NULL DEFAULT 0,
                 retention_days INTEGER NOT NULL DEFAULT 30,
@@ -1684,7 +1684,7 @@ def delete_user_account(user_id: str) -> bool:
 # ==============================================================================
 
 def _row_to_gmail_connection(r: sqlite3.Row) -> Dict[str, Any]:
-    scopes: List[str] = ["https://www.googleapis.com/auth/gmail.readonly"]
+    scopes: List[str] = ["https://www.googleapis.com/auth/gmail.metadata"]
     try:
         parsed = json.loads(r["granted_scopes"]) if r["granted_scopes"] else []
         if isinstance(parsed, list):
@@ -1734,7 +1734,7 @@ def save_gmail_oauth_transaction(tx_data: Dict[str, Any]) -> None:
                     tx_data["sessionId"],
                     tx_data["codeVerifierEncrypted"],
                     tx_data["redirectUri"],
-                    tx_data.get("requestedScope", "https://www.googleapis.com/auth/gmail.readonly"),
+                    tx_data.get("requestedScope", "https://www.googleapis.com/auth/gmail.metadata"),
                     tx_data.get("actionType", "connect"),
                     tx_data.get("expiresAt", now + 600),
                     tx_data.get("consumedAt"),
@@ -1835,7 +1835,7 @@ def save_gmail_connection(conn_data: Dict[str, Any]) -> Dict[str, Any]:
         return postgres_database.save_gmail_connection(conn_data)
     now = time.time()
     conn_id = conn_data.get("id") or f"gmconn_{secrets.token_hex(12)}"
-    scopes_json = json.dumps(conn_data.get("grantedScopes", ["https://www.googleapis.com/auth/gmail.readonly"]))
+    scopes_json = json.dumps(conn_data.get("grantedScopes", ["https://www.googleapis.com/auth/gmail.metadata"]))
     with _db_lock:
         with get_db_connection() as conn:
             conn.execute(

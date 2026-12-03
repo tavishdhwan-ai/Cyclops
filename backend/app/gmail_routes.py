@@ -4,7 +4,7 @@ and Resumable Historical Mailbox Metadata Ingestion.
 All endpoints enforce verified two-channel Cyclops session identity.
 """
 from typing import Optional
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -20,7 +20,16 @@ from app.gmail_service import (
 )
 from app import gmail_ingestion_engine
 
-router = APIRouter(prefix="/api/integrations/gmail", tags=["Gmail Integration"])
+def _set_no_store_headers(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    response.headers["Pragma"] = "no-cache"
+
+
+router = APIRouter(
+    prefix="/api/integrations/gmail",
+    tags=["Gmail Integration"],
+    dependencies=[Depends(_set_no_store_headers)],
+)
 
 
 class GmailStartRequest(BaseModel):
@@ -48,6 +57,10 @@ class IngestionStartRequest(BaseModel):
 def _error_response(exc: GmailIntegrationError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.http_status,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            "Pragma": "no-cache",
+        },
         content={
             "success": False,
             "error": exc.code,

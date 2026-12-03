@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, Suspense, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
 import { validateEmail, sanitizeRedirectPath } from '../../lib/authUtils';
@@ -1396,13 +1397,12 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
           <div className="border-t border-zinc-100 dark:border-zinc-800/80 pt-4 text-center">
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
               We don&apos;t use your security scans for advertising. See our{' '}
-              <button
-                type="button"
-                onClick={() => setShowPrivacyModal(true)}
-                className="underline hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer font-medium"
+              <Link
+                href="/privacy"
+                className="underline hover:text-zinc-800 dark:hover:text-zinc-200 font-medium"
               >
                 Privacy Policy
-              </button>{' '}
+              </Link>{' '}
               to learn how your data is handled.
             </p>
           </div>
@@ -1410,13 +1410,12 @@ export function LoginFormContent({ defaultMode }: { defaultMode?: 'signin' | 'si
 
         {/* Footer Links */}
         <div className="text-center text-xs text-zinc-400 space-x-4">
-          <button
-            type="button"
-            onClick={() => setShowPrivacyModal(true)}
+          <Link
+            href="/privacy"
             className="hover:text-zinc-600 dark:hover:text-zinc-300 underline"
           >
             Privacy Policy
-          </button>
+          </Link>
           <span>•</span>
           <button
             type="button"

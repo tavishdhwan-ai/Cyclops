@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import {
   Database,
   Play,
@@ -422,9 +423,15 @@ export const MailboxIntelligencePanel: React.FC<MailboxIntelligencePanelProps> =
             attachments, and embedded links are never retrieved or stored.
           </li>
           <li>
-            <strong className="text-foreground">Storage & retention:</strong> Processed on Cyclops&apos;s backend,
-            encrypted at rest with AES-256-GCM, and automatically retained for at most{' '}
-            {ingStatus.retentionDays} days.
+            <strong className="text-foreground">Storage &amp; retention:</strong> Detailed header metadata payloads
+            are encrypted at rest with AES-256-GCM, while structural triage fields (IDs, timestamps, flags,
+            SPF/DKIM/DMARC header-observed status, and keyed sender identifiers) are stored in access-controlled
+            PostgreSQL tables. Active rows carry a max {ingStatus.retentionDays}-day expiration target for scheduled
+            purge, subject to standard database backup lifecycle windows.{' '}
+            <Link href="/privacy" className="underline text-foreground font-medium">
+              Read Privacy Policy
+            </Link>
+            .
           </li>
           <li>
             <strong className="text-foreground">Strict boundaries:</strong> Never used for advertising, general AI

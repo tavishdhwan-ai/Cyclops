@@ -102,13 +102,13 @@ const CALLBACK_BANNERS: Record<
   },
   missing_permissions: {
     tone: 'warning',
-    title: 'Read-Only Permission Missing',
-    message: 'Google did not grant the required gmail.readonly permission.',
+    title: 'Metadata Permission Missing',
+    message: 'Google did not grant the required gmail.metadata permission.',
   },
   excessive_permissions: {
     tone: 'error',
     title: 'Scope Validation Failed',
-    message: 'Returned permissions exceeded Cyclops’s strict read-only boundary and were rejected.',
+    message: 'Returned permissions exceeded Cyclops’s strict gmail.metadata boundary and were rejected.',
   },
   missing_refresh_token: {
     tone: 'warning',
@@ -587,11 +587,11 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-zinc-800 dark:text-zinc-200">Granted Scope</span>
                 <code className="text-[11px] px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
-                  gmail.readonly
+                  gmail.metadata
                 </code>
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                Stage 1 verification only: Cyclops checks mailbox profile availability without downloading message bodies, attachments, or sender histories.
+                Least-privilege metadata-only read access: Cyclops cannot read email bodies or attachments, and cannot send, delete, or modify emails.
               </p>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                 {gmailStatus.testingModeNotice ||
@@ -635,34 +635,51 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
                   <span>Gmail Reauthorisation Required</span>
                 </div>
                 <p className="text-amber-800 dark:text-amber-300">
-                  Access for <strong>{gmailStatus.gmailAddress}</strong> has expired or been revoked (Google Testing mode tokens expire after 7 days). Reconnect your Gmail account to restore verification, or disconnect it cleanly.
+                  {gmailStatus.reauthReason === 'scope_upgrade_required' ? (
+                    <>
+                      Your connection for <strong>{gmailStatus.gmailAddress}</strong> uses legacy{' '}
+                      <code>gmail.readonly</code> permissions. Please disconnect Gmail and reconnect to authorise
+                      least-privilege <code>gmail.metadata</code> access.
+                    </>
+                  ) : (
+                    <>
+                      Access for <strong>{gmailStatus.gmailAddress}</strong> has expired or been revoked (Google Testing
+                      mode tokens expire after 7 days). Reconnect your Gmail account to restore verification, or
+                      disconnect it cleanly.
+                    </>
+                  )}
                 </p>
               </div>
             )}
 
             {/* Privacy & User Consent Disclosure BEFORE Initiating OAuth */}
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/50 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>Privacy &amp; Read-Only Access Disclosure</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Privacy &amp; Metadata-Only Access Disclosure</span>
+                </div>
+                <Link
+                  href="/privacy"
+                  className="text-[11px] font-semibold underline text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white"
+                >
+                  Privacy Policy &amp; Limited Use
+                </Link>
               </div>
 
               <ul className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-400 list-disc pl-5">
                 <li>
-                  Cyclops requests strictly <strong>read-only Gmail access</strong> (
-                  <code className="text-[11px]">https://www.googleapis.com/auth/gmail.readonly</code>).
+                  Cyclops requests strictly <strong>metadata-only read access</strong> (
+                  <code className="text-[11px]">https://www.googleapis.com/auth/gmail.metadata</code>).
                 </li>
                 <li>
-                  Cyclops <strong>cannot send, delete, or modify</strong> any emails or account settings.
+                  Cyclops <strong>cannot send, delete, or modify</strong> any emails or account settings, and cannot read message bodies or attachments.
                 </li>
                 <li>
-                  This stage verifies your Gmail connection using only your mailbox address without downloading email contents, attachments, or message lists.
+                  Connecting Gmail verifies your mailbox address first; any historical header metadata ingestion requires a separate explicit consent step.
                 </li>
                 <li>
-                  Future Trust Graph or mailbox analysis features will require clear user disclosure before any email metadata processing begins.
-                </li>
-                <li>
-                  Cyclops never trains AI models on Gmail data, never shares Gmail data with third-party AI or analytics providers, and lets you disconnect Gmail at any time.
+                  Cyclops adheres to Google&apos;s API Services User Data Policy (Limited Use), never trains AI models on Gmail data, never shares Gmail data with third-party AI or analytics providers, and lets you disconnect Gmail at any time.
                 </li>
               </ul>
 

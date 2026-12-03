@@ -969,13 +969,13 @@ def test_gmail_ingestion_migration_007_integrity_retention_and_rls(monkeypatch):
             "userId": user_a,
             "gmailAddress": email_a,
             "encryptedRefreshToken": "enc-refresh-a",
-            "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+            "grantedScopes": ["https://www.googleapis.com/auth/gmail.metadata"],
         })
         conn_b = postgres_database.save_gmail_connection({
             "userId": user_b,
             "gmailAddress": email_b,
             "encryptedRefreshToken": "enc-refresh-b",
-            "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+            "grantedScopes": ["https://www.googleapis.com/auth/gmail.metadata"],
         })
 
         # 1. Cross-user connection_id / consent_id rejection via PostgreSQL composite FKs
@@ -986,7 +986,7 @@ def test_gmail_ingestion_migration_007_integrity_retention_and_rls(monkeypatch):
                         """
                         INSERT INTO public.gmail_ingestion_consents (
                             user_id, connection_id, gmail_address, consent_version, approved_scope, retention_days
-                        ) VALUES (%s, %s, %s, 'v1', 'gmail.readonly:metadata-only', 30);
+                        ) VALUES (%s, %s, %s, 'v1', 'gmail.metadata:metadata-only', 30);
                         """,
                         (user_a, conn_b["id"], email_a),
                     )
@@ -997,7 +997,7 @@ def test_gmail_ingestion_migration_007_integrity_retention_and_rls(monkeypatch):
             connection_id=conn_a["id"],
             gmail_address=email_a,
             consent_version="v1.0-metadata-only",
-            approved_scope="gmail.readonly:metadata-only",
+            approved_scope="gmail.metadata:metadata-only",
             pilot_tier="developer_pilot_100",
             full_mailbox_confirmed=False,
             retention_days=30,
@@ -1210,7 +1210,7 @@ def test_gmail_ingestion_migration_007_integrity_retention_and_rls(monkeypatch):
             connection_id=conn_a["id"],
             gmail_address=email_a,
             consent_version="v1.0-metadata-only",
-            approved_scope="gmail.readonly:metadata-only",
+            approved_scope="gmail.metadata:metadata-only",
             pilot_tier="developer_pilot_100",
             full_mailbox_confirmed=False,
             retention_days=30,
