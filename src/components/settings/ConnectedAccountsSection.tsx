@@ -20,6 +20,7 @@ import { Card } from '../ui/Card';
 import { Badge } from '../ui/Badge';
 import { useAuth } from '../../context/AuthContext';
 import { useDemoContext } from '../../context/DemoContext';
+import { MailboxIntelligencePanel } from './MailboxIntelligencePanel';
 
 export interface GmailConnectionStatus {
   configured: boolean;
@@ -713,6 +714,10 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
           </div>
         )}
       </Card>
+
+      {gmailStatus?.connected && (
+        <MailboxIntelligencePanel onReauthRequired={fetchStatus} />
+      )}
 
       {/* Disconnect Confirmation Modal */}
       {showDisconnectModal && (

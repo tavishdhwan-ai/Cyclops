@@ -261,11 +261,13 @@ def init_db():
                 last_error_code TEXT,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
+                UNIQUE(id, user_id),
                 FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_gmail_connections_user_id ON gmail_connections(user_id);
             CREATE INDEX IF NOT EXISTS idx_gmail_connections_status ON gmail_connections(status);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_gmail_connections_id_user ON gmail_connections(id, user_id);
 
             CREATE TABLE IF NOT EXISTS gmail_oauth_transactions (
                 id TEXT PRIMARY KEY,
@@ -285,7 +287,133 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_gmail_oauth_tx_state_hash ON gmail_oauth_transactions(state_hash);
             CREATE INDEX IF NOT EXISTS idx_gmail_oauth_tx_user_id ON gmail_oauth_transactions(user_id);
             CREATE INDEX IF NOT EXISTS idx_gmail_oauth_tx_expires_at ON gmail_oauth_transactions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS gmail_ingestion_consents (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                gmail_address TEXT NOT NULL,
+                consent_version TEXT NOT NULL DEFAULT 'v1.0-metadata-only',
+                approved_scope TEXT NOT NULL DEFAULT 'gmail.readonly:metadata-only',
+                pilot_tier TEXT NOT NULL DEFAULT 'developer_pilot_100',
+                full_mailbox_confirmed INTEGER NOT NULL DEFAULT 0,
+                retention_days INTEGER NOT NULL DEFAULT 30,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                granted_at REAL NOT NULL,
+                withdrawn_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(user_id, connection_id),
+                UNIQUE(id, user_id, connection_id),
+                CHECK (retention_days >= 1 AND retention_days <= 30),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (connection_id, user_id) REFERENCES gmail_connections(id, user_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS gmail_ingestion_jobs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                consent_id TEXT NOT NULL,
+                gmail_address TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'not_started',
+                pilot_limit INTEGER NOT NULL DEFAULT 100,
+                full_mailbox_approved INTEGER NOT NULL DEFAULT 0,
+                estimated_mailbox_total INTEGER,
+                latest_history_id TEXT,
+                next_page_token_encrypted TEXT,
+                discovery_completed INTEGER NOT NULL DEFAULT 0,
+                unique_discovered_count INTEGER NOT NULL DEFAULT 0,
+                processed_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                storage_bytes_used INTEGER NOT NULL DEFAULT 0,
+                retry_after_at REAL,
+                last_checkpoint_at REAL,
+                lease_token TEXT,
+                lease_expires_at REAL,
+                lease_epoch INTEGER NOT NULL DEFAULT 0,
+                last_error_code TEXT,
+                last_error_message TEXT,
+                started_at REAL,
+                completed_at REAL,
+                cancelled_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(id, user_id, connection_id),
+                CHECK (pilot_limit >= 1 AND pilot_limit <= 100),
+                CHECK (status IN (
+                    'not_started', 'queued', 'running', 'paused',
+                    'rate_limited', 'reauth_required', 'interrupted',
+                    'completed', 'failed', 'cancelled'
+                )),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (connection_id, user_id) REFERENCES gmail_connections(id, user_id) ON DELETE CASCADE,
+                FOREIGN KEY (consent_id, user_id, connection_id) REFERENCES gmail_ingestion_consents(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_gmail_ing_jobs_user_conn ON gmail_ingestion_jobs(user_id, connection_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS gmail_ingestion_checkpoints (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                gmail_message_id TEXT NOT NULL,
+                gmail_thread_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error_code TEXT,
+                discovered_at REAL NOT NULL,
+                processed_at REAL,
+                expires_at REAL NOT NULL DEFAULT 0,
+                UNIQUE(connection_id, gmail_message_id),
+                CHECK (status IN ('pending', 'processed', 'skipped', 'failed', 'deleted_upstream')),
+                FOREIGN KEY (job_id, user_id, connection_id) REFERENCES gmail_ingestion_jobs(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_gmail_ing_cp_job_status ON gmail_ingestion_checkpoints(job_id, status, discovered_at);
+
+            CREATE TABLE IF NOT EXISTS gmail_message_metadata (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                gmail_message_id TEXT NOT NULL,
+                gmail_thread_id TEXT NOT NULL,
+                internal_timestamp REAL NOT NULL,
+                direction TEXT NOT NULL DEFAULT 'unknown',
+                is_spam INTEGER NOT NULL DEFAULT 0,
+                is_trash INTEGER NOT NULL DEFAULT 0,
+                is_unread INTEGER NOT NULL DEFAULT 0,
+                spf_result TEXT NOT NULL DEFAULT 'unknown',
+                dkim_result TEXT NOT NULL DEFAULT 'unknown',
+                dmarc_result TEXT NOT NULL DEFAULT 'unknown',
+                auth_trust_status TEXT NOT NULL DEFAULT 'unverified',
+                recipient_count INTEGER NOT NULL DEFAULT 0,
+                sender_key_id TEXT,
+                sender_domain_key_id TEXT,
+                encrypted_metadata TEXT NOT NULL,
+                payload_bytes INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(connection_id, gmail_message_id),
+                CHECK (direction IN ('inbound', 'outbound', 'self', 'mailing_list', 'unknown')),
+                CHECK (auth_trust_status IN ('header_observed', 'unverified', 'unknown')),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (connection_id, user_id) REFERENCES gmail_connections(id, user_id) ON DELETE CASCADE,
+                FOREIGN KEY (job_id, user_id, connection_id) REFERENCES gmail_ingestion_jobs(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_gmail_msg_meta_user_ts ON gmail_message_metadata(user_id, internal_timestamp);
+            CREATE INDEX IF NOT EXISTS idx_gmail_msg_meta_expires_at ON gmail_message_metadata(expires_at);
             """)
+            try:
+                conn.execute("ALTER TABLE gmail_ingestion_checkpoints ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+            except Exception:
+                pass
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_gmail_ing_cp_expires_at ON gmail_ingestion_checkpoints(expires_at)")
 
 
 # Initialize database tables immediately on import
@@ -1535,6 +1663,10 @@ def delete_user_account(user_id: str) -> bool:
         return postgres_database.delete_user_account(user_id)
     with _db_lock:
         with get_db_connection() as conn:
+            conn.execute("DELETE FROM gmail_message_metadata WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_checkpoints WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_jobs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_consents WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM gmail_oauth_transactions WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM gmail_connections WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM auth_challenges WHERE user_id = ?", (user_id,))
@@ -1833,6 +1965,10 @@ def delete_gmail_connection(user_id: str) -> bool:
         return postgres_database.delete_gmail_connection(user_id)
     with _db_lock:
         with get_db_connection() as conn:
+            conn.execute("DELETE FROM gmail_message_metadata WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_checkpoints WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_jobs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM gmail_ingestion_consents WHERE user_id = ?", (user_id,))
             cur = conn.execute("DELETE FROM gmail_connections WHERE user_id = ?", (user_id,))
             return cur.rowcount > 0
 

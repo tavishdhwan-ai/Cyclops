@@ -28,6 +28,15 @@ app = FastAPI(
     version="0.1.0",
 )
 
+
+@app.on_event("startup")
+async def _startup_retention_purge():
+    try:
+        from app import gmail_ingestion_engine
+        await run_in_threadpool(gmail_ingestion_engine.maybe_run_opportunistic_retention_purge, True)
+    except Exception:
+        pass
+
 # Configure CORS to allow Chrome Extensions and local development endpoints
 app.add_middleware(
     CORSMiddleware,

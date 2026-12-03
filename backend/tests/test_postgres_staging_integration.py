@@ -926,3 +926,382 @@ def test_postgres_atomic_concurrent_finalization_and_passkey_guard(test_user_pai
         except Exception:
             pass
 
+
+def test_gmail_ingestion_migration_007_integrity_retention_and_rls(monkeypatch):
+    """
+    Validates Migration 007 against staging PostgreSQL:
+    1. Composite FK ownership enforcement (cross-user connection_id / consent_id rejection).
+    2. Concurrent worker lease acquisition.
+    3. Expired lease recovery.
+    4. Idempotent metadata upsert.
+    5. 100-message pilot limit enforcement across multiple jobs.
+    6. Checkpoint recovery.
+    7. Consent withdrawal, immediate deletion (metadata + checkpoints), and stale-worker fencing.
+    8. Retention expiry purge (metadata + checkpoints).
+    9. RLS enabled + PUBLIC/anon/authenticated privilege denial on all 4 007 tables.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from app import gmail_ingestion_db
+    from app.gmail_metadata_crypto import encrypt_metadata_json
+
+    if not os.getenv("GMAIL_METADATA_ENCRYPTION_KEY"):
+        monkeypatch.setenv(
+            "GMAIL_METADATA_ENCRYPTION_KEY",
+            base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+        )
+
+    with postgres_database.get_pg_connection(STAGING_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.gmail_ingestion_jobs') AS tbl;")
+            row = cur.fetchone()
+            if not row or row.get("tbl") is None:
+                pytest.skip("Migration 007 not yet applied to staging database.")
+
+    user_a = str(uuid.uuid4())
+    user_b = str(uuid.uuid4())
+    email_a = f"ing_a_{user_a[:8]}@gmail.com"
+    email_b = f"ing_b_{user_b[:8]}@gmail.com"
+
+    try:
+        postgres_database.save_or_update_user_profile(user_a, {"email": email_a, "displayName": "Staging A"})
+        postgres_database.save_or_update_user_profile(user_b, {"email": email_b, "displayName": "Staging B"})
+        conn_a = postgres_database.save_gmail_connection({
+            "userId": user_a,
+            "gmailAddress": email_a,
+            "encryptedRefreshToken": "enc-refresh-a",
+            "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        })
+        conn_b = postgres_database.save_gmail_connection({
+            "userId": user_b,
+            "gmailAddress": email_b,
+            "encryptedRefreshToken": "enc-refresh-b",
+            "grantedScopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+        })
+
+        # 1. Cross-user connection_id / consent_id rejection via PostgreSQL composite FKs
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                with pytest.raises(Exception):
+                    cur.execute(
+                        """
+                        INSERT INTO public.gmail_ingestion_consents (
+                            user_id, connection_id, gmail_address, consent_version, approved_scope, retention_days
+                        ) VALUES (%s, %s, %s, 'v1', 'gmail.readonly:metadata-only', 30);
+                        """,
+                        (user_a, conn_b["id"], email_a),
+                    )
+                pg_conn.rollback()
+
+        consent_a = gmail_ingestion_db.upsert_consent(
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            gmail_address=email_a,
+            consent_version="v1.0-metadata-only",
+            approved_scope="gmail.readonly:metadata-only",
+            pilot_tier="developer_pilot_100",
+            full_mailbox_confirmed=False,
+            retention_days=30,
+        )
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                with pytest.raises(Exception):
+                    cur.execute(
+                        """
+                        INSERT INTO public.gmail_ingestion_jobs (
+                            user_id, connection_id, consent_id, gmail_address
+                        ) VALUES (%s, %s, %s, %s);
+                        """,
+                        (user_a, conn_b["id"], consent_a["id"], email_a),
+                    )
+                pg_conn.rollback()
+
+        def _pg_record(msg_id: str, thr_id: str) -> Dict[str, Any]:
+            return {
+                "gmailMessageId": msg_id,
+                "gmailThreadId": thr_id,
+                "internalTimestamp": 1700000000.0,
+                "direction": "inbound",
+                "isSpam": False,
+                "isTrash": False,
+                "isUnread": False,
+                "spfResult": "pass",
+                "dkimResult": "pass",
+                "dmarcResult": "pass",
+                "authTrustStatus": "header_observed",
+                "recipientCount": 1,
+                "senderKeyId": "sk_pg",
+                "senderDomainKeyId": "sdk_pg",
+                "encryptedMetadata": encrypt_metadata_json(
+                    json.dumps({"id": msg_id}),
+                    user_id=user_a,
+                    connection_id=conn_a["id"],
+                    record_id=msg_id,
+                ),
+                "payloadBytes": 50,
+                "expiresAt": time.time() + 30 * 86400,
+            }
+
+        # 2. Concurrent worker lease acquisition
+        job1 = gmail_ingestion_db.create_job(
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            consent_id=consent_a["id"],
+            gmail_address=email_a,
+            pilot_limit=100,
+            full_mailbox_approved=False,
+        )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(
+                    lambda _: gmail_ingestion_db.claim_job_lease(job1["id"], user_a, 25.0),
+                    range(4),
+                )
+            )
+        winners = [r for r in results if r is not None]
+        assert len(winners) == 1
+        first_epoch = winners[0]["leaseEpoch"]
+
+        # 3. Expired lease recovery
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.gmail_ingestion_jobs SET lease_expires_at = NOW() - INTERVAL '5 seconds' WHERE id = %s;",
+                    (job1["id"],),
+                )
+            pg_conn.commit()
+        recovered = gmail_ingestion_db.claim_job_lease(job1["id"], user_a, 25.0)
+        assert recovered is not None
+        assert recovered["leaseEpoch"] > first_epoch
+
+        # 4 & 5 & 6. Checkpoint recovery, idempotent metadata upsert, and 100-message pilot limit
+        discovered = [{"id": f"pg_msg_{i}", "threadId": f"pg_thr_{i}"} for i in range(100)]
+        gmail_ingestion_db.record_discovered_messages(
+            job_id=job1["id"],
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            lease_token=recovered["leaseToken"],
+            lease_epoch=recovered["leaseEpoch"],
+            messages=discovered,
+            next_page_token_encrypted="tok-1",
+            discovery_completed=False,
+            estimated_total=100,
+            latest_history_id="1",
+            retention_days=30,
+        )
+        gmail_ingestion_db.commit_processed_batch(
+            job_id=job1["id"],
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            lease_token=recovered["leaseToken"],
+            lease_epoch=recovered["leaseEpoch"],
+            processed_records=[_pg_record("pg_msg_0", "pg_thr_0")],
+            skipped_ids=[],
+            failed_items=[],
+            storage_budget_bytes=50 * 1024 * 1024,
+        )
+        # Checkpoint recovery returns remaining 99 pending IDs
+        pending = gmail_ingestion_db.fetch_pending_checkpoint_batch(job1["id"], user_a, 200)
+        assert len(pending) == 99
+
+        # Unsupported auth_trust_status (e.g. 'verified') must be rejected by both DB layer and PG CHECK
+        bad_trust_rec = _pg_record("pg_msg_bad_trust", "pg_thr_bad_trust")
+        bad_trust_rec["authTrustStatus"] = "verified"
+        with pytest.raises(ValueError, match="Unsupported auth_trust_status"):
+            gmail_ingestion_db.commit_processed_batch(
+                job_id=job1["id"],
+                user_id=user_a,
+                connection_id=conn_a["id"],
+                lease_token=recovered["leaseToken"],
+                lease_epoch=recovered["leaseEpoch"],
+                processed_records=[bad_trust_rec],
+                skipped_ids=[],
+                failed_items=[],
+                storage_budget_bytes=50 * 1024 * 1024,
+            )
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                with pytest.raises(Exception):
+                    cur.execute(
+                        """
+                        INSERT INTO public.gmail_message_metadata (
+                            user_id, connection_id, job_id, gmail_message_id, gmail_thread_id,
+                            internal_timestamp, direction, auth_trust_status,
+                            encrypted_metadata, payload_bytes, expires_at
+                        ) VALUES (%s, %s, %s, 'pg_bad_sql', 'pg_bad_thr', NOW(), 'inbound', 'verified', 'enc', 10, NOW() + INTERVAL '1 day');
+                        """,
+                        (user_a, conn_a["id"], job1["id"]),
+                    )
+                pg_conn.rollback()
+
+        # Commit remaining 99 + duplicate pg_msg_0 (idempotent upsert)
+        gmail_ingestion_db.commit_processed_batch(
+            job_id=job1["id"],
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            lease_token=recovered["leaseToken"],
+            lease_epoch=recovered["leaseEpoch"],
+            processed_records=[_pg_record(f"pg_msg_{i}", f"pg_thr_{i}") for i in range(100)],
+            skipped_ids=[],
+            failed_items=[],
+            storage_budget_bytes=50 * 1024 * 1024,
+        )
+        gmail_ingestion_db.update_job_after_step(
+            job_id=job1["id"],
+            user_id=user_a,
+            lease_token=recovered["leaseToken"],
+            lease_epoch=recovered["leaseEpoch"],
+            new_status="completed",
+            completed=True,
+        )
+        assert gmail_ingestion_db.count_stored_metadata_for_connection(user_a, conn_a["id"]) == 100
+
+        # Second job cannot exceed 100-message pilot cap at DB level
+        job2 = gmail_ingestion_db.create_job(
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            consent_id=consent_a["id"],
+            gmail_address=email_a,
+            pilot_limit=100,
+            full_mailbox_approved=True,
+        )
+        claimed2 = gmail_ingestion_db.claim_job_lease(job2["id"], user_a, 25.0)
+        assert claimed2 is not None
+        with pytest.raises(ValueError, match="100-message developer pilot limit reached"):
+            gmail_ingestion_db.commit_processed_batch(
+                job_id=job2["id"],
+                user_id=user_a,
+                connection_id=conn_a["id"],
+                lease_token=claimed2["leaseToken"],
+                lease_epoch=claimed2["leaseEpoch"],
+                processed_records=[_pg_record("pg_msg_101", "pg_thr_101")],
+                skipped_ids=[],
+                failed_items=[],
+                storage_budget_bytes=50 * 1024 * 1024,
+            )
+
+        # 7. Consent withdrawal, immediate deletion (metadata + checkpoints), and stale-worker fencing
+        gmail_ingestion_db.withdraw_consent(user_a, conn_a["id"])
+        gmail_ingestion_db.delete_imported_data_and_fence_workers(user_a, include_consents=False)
+        assert gmail_ingestion_db.count_stored_metadata_for_connection(user_a, conn_a["id"]) == 0
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM public.gmail_ingestion_checkpoints WHERE user_id = %s;", (user_a,))
+                ckpt_row = cur.fetchone()
+                assert ckpt_row is not None and int(ckpt_row["cnt"]) == 0
+
+        # Stale worker from job2 cannot recreate deleted rows
+        with pytest.raises(PermissionError):
+            gmail_ingestion_db.commit_processed_batch(
+                job_id=job2["id"],
+                user_id=user_a,
+                connection_id=conn_a["id"],
+                lease_token=claimed2["leaseToken"],
+                lease_epoch=claimed2["leaseEpoch"],
+                processed_records=[_pg_record("pg_msg_stale", "pg_thr_stale")],
+                skipped_ids=[],
+                failed_items=[],
+                storage_budget_bytes=50 * 1024 * 1024,
+            )
+        assert gmail_ingestion_db.count_stored_metadata_for_connection(user_a, conn_a["id"]) == 0
+
+        # 8. Retention expiry purge (metadata + checkpoints)
+        consent_a2 = gmail_ingestion_db.upsert_consent(
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            gmail_address=email_a,
+            consent_version="v1.0-metadata-only",
+            approved_scope="gmail.readonly:metadata-only",
+            pilot_tier="developer_pilot_100",
+            full_mailbox_confirmed=False,
+            retention_days=30,
+        )
+        job3 = gmail_ingestion_db.create_job(
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            consent_id=consent_a2["id"],
+            gmail_address=email_a,
+            pilot_limit=100,
+            full_mailbox_approved=False,
+        )
+        claimed3 = gmail_ingestion_db.claim_job_lease(job3["id"], user_a, 25.0)
+        assert claimed3 is not None
+        gmail_ingestion_db.record_discovered_messages(
+            job_id=job3["id"],
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            lease_token=claimed3["leaseToken"],
+            lease_epoch=claimed3["leaseEpoch"],
+            messages=[{"id": "pg_exp_1", "threadId": "t1"}],
+            next_page_token_encrypted=None,
+            discovery_completed=True,
+            estimated_total=1,
+            latest_history_id="1",
+            retention_days=30,
+        )
+        gmail_ingestion_db.commit_processed_batch(
+            job_id=job3["id"],
+            user_id=user_a,
+            connection_id=conn_a["id"],
+            lease_token=claimed3["leaseToken"],
+            lease_epoch=claimed3["leaseEpoch"],
+            processed_records=[_pg_record("pg_exp_1", "t1")],
+            skipped_ids=[],
+            failed_items=[],
+            storage_budget_bytes=50 * 1024 * 1024,
+        )
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.gmail_message_metadata SET expires_at = NOW() - INTERVAL '1 hour' WHERE user_id = %s;",
+                    (user_a,),
+                )
+                cur.execute(
+                    "UPDATE public.gmail_ingestion_checkpoints SET expires_at = NOW() - INTERVAL '1 hour' WHERE user_id = %s;",
+                    (user_a,),
+                )
+            pg_conn.commit()
+        purged = gmail_ingestion_db.purge_expired_ingestion_data()
+        assert purged["metadataDeleted"] >= 1
+        assert purged["checkpointsDeleted"] >= 1
+
+        # 9. RLS enabled + PUBLIC / anon / authenticated privilege denial
+        with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+            with pg_conn.cursor() as cur:
+                for tbl in (
+                    "gmail_ingestion_consents",
+                    "gmail_ingestion_jobs",
+                    "gmail_ingestion_checkpoints",
+                    "gmail_message_metadata",
+                ):
+                    cur.execute(
+                        "SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass(%s);",
+                        (f"public.{tbl}",),
+                    )
+                    rls_row = cur.fetchone()
+                    assert rls_row is not None and rls_row.get("relrowsecurity") is True
+                    for role in ("public", "anon", "authenticated"):
+                        if role != "public":
+                            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role,))
+                            if cur.fetchone() is None:
+                                continue
+                        for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                            cur.execute(
+                                "SELECT has_table_privilege(%s, %s, %s) AS has_priv;",
+                                (role, f"public.{tbl}", priv),
+                            )
+                            priv_row = cur.fetchone()
+                            assert priv_row is not None and priv_row.get("has_priv") is False
+    finally:
+        try:
+            with postgres_database.get_pg_connection(STAGING_URL) as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.gmail_message_metadata WHERE user_id IN (%s, %s);", (user_a, user_b))
+                    cur.execute("DELETE FROM public.gmail_ingestion_checkpoints WHERE user_id IN (%s, %s);", (user_a, user_b))
+                    cur.execute("DELETE FROM public.gmail_ingestion_jobs WHERE user_id IN (%s, %s);", (user_a, user_b))
+                    cur.execute("DELETE FROM public.gmail_ingestion_consents WHERE user_id IN (%s, %s);", (user_a, user_b))
+                    cur.execute("DELETE FROM public.gmail_connections WHERE user_id IN (%s, %s);", (user_a, user_b))
+                    cur.execute("DELETE FROM public.user_profiles WHERE user_id IN (%s, %s);", (user_a, user_b))
+                pg_conn.commit()
+        except Exception:
+            pass
+

@@ -35,7 +35,8 @@ assert(
   'Proxy route must enforce same-origin CSRF checks on state-changing requests'
 );
 assert(
-  proxyRoute.includes("ALLOWED_SUBPATHS = new Set(['status', 'start', 'verify', 'reconnect', 'disconnect'])"),
+  proxyRoute.includes('ALLOWED_SUBPATHS = new Set(') &&
+    ['status', 'start', 'verify', 'reconnect', 'disconnect'].every((p) => proxyRoute.includes(p)),
   'Proxy route must restrict forwarded endpoints to the Gmail integration allowlist'
 );
 assert(
@@ -77,5 +78,19 @@ assert(
 assert(settingsPage.includes('<ConnectedAccountsSection'), 'Settings page must render ConnectedAccountsSection');
 assert(settingsPage.includes('<Suspense'), 'Settings page using useSearchParams must be wrapped in Suspense');
 console.log('✓ Settings page integration verified');
+
+// Test 5: Verify Mailbox Intelligence UI & Gmail ingestion proxy subpaths
+console.log('Test 5: Verify MailboxIntelligencePanel UI & ingestion proxy allowlist');
+const proxyCode2 = readRepoFile('src/app/api/integrations/gmail/[...path]/route.ts');
+for (const sub of ['ingestion/status', 'ingestion/consent', 'ingestion/start', 'ingestion/step', 'ingestion/pause', 'ingestion/resume', 'ingestion/cancel', 'ingestion/data']) {
+  assert(proxyCode2.includes(sub), `Proxy route must allowlist ${sub}`);
+}
+assert(sectionCode.includes('<MailboxIntelligencePanel'), 'ConnectedAccountsSection must integrate MailboxIntelligencePanel');
+const mailboxPanel = readRepoFile('src/components/settings/MailboxIntelligencePanel.tsx');
+assert(mailboxPanel.includes('Metadata-Only Analysis Disclosure'), 'Must display metadata-only disclosure');
+assert(mailboxPanel.includes('Start Analysis'), 'Must provide Start Analysis control');
+assert(mailboxPanel.includes('Delete Imported Data'), 'Must provide Delete Imported Data control');
+assert(mailboxPanel.includes('Withdraw Consent'), 'Must support consent withdrawal');
+console.log('✓ MailboxIntelligencePanel UI & ingestion proxy checks passed');
 
 console.log('--- All Gmail Integration Frontend Tests Passed Successfully! ---');

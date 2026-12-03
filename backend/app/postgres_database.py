@@ -1597,6 +1597,10 @@ def delete_user_account(user_id: str) -> bool:
                 cur.execute("DELETE FROM public.auth_audit_events WHERE user_id::text = %s;", (str(user_id),))
                 # 2. Groundwork & Gmail integration tables (if present)
                 for extra_tbl in (
+                    "gmail_message_metadata",
+                    "gmail_ingestion_checkpoints",
+                    "gmail_ingestion_jobs",
+                    "gmail_ingestion_consents",
                     "gmail_oauth_transactions",
                     "gmail_connections",
                     "connected_accounts",
@@ -1605,9 +1609,11 @@ def delete_user_account(user_id: str) -> bool:
                     "trust_nodes",
                 ):
                     try:
+                        cur.execute(f"SAVEPOINT sp_{extra_tbl};")
                         cur.execute(f"DELETE FROM public.{extra_tbl} WHERE user_id::text = %s;", (str(user_id),))
+                        cur.execute(f"RELEASE SAVEPOINT sp_{extra_tbl};")
                     except Exception:
-                        pass
+                        cur.execute(f"ROLLBACK TO SAVEPOINT sp_{extra_tbl};")
                 # 3. User profile
                 cur.execute("DELETE FROM public.user_profiles WHERE user_id::text = %s;", (str(user_id),))
     return True

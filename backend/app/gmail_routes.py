@@ -1,9 +1,10 @@
 """
-FastAPI Router for Cyclops Gmail OAuth 2.0 Integration & Connection Management.
+FastAPI Router for Cyclops Gmail OAuth 2.0 Integration, Connection Management,
+and Resumable Historical Mailbox Metadata Ingestion.
 All endpoints enforce verified two-channel Cyclops session identity.
 """
 from typing import Optional
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -17,6 +18,7 @@ from app.gmail_service import (
     verify_gmail_connection,
     disconnect_gmail_connection,
 )
+from app import gmail_ingestion_engine
 
 router = APIRouter(prefix="/api/integrations/gmail", tags=["Gmail Integration"])
 
@@ -30,6 +32,17 @@ class GmailCallbackRequest(BaseModel):
     state: Optional[str] = None
     code: Optional[str] = None
     error: Optional[str] = None
+
+
+class IngestionConsentRequest(BaseModel):
+    accept: bool = False
+    withdraw: bool = False
+    deleteExistingData: bool = False
+    fullMailboxConfirmed: bool = False
+
+
+class IngestionStartRequest(BaseModel):
+    fullMailboxConfirmed: bool = False
 
 
 def _error_response(exc: GmailIntegrationError) -> JSONResponse:
@@ -146,11 +159,129 @@ async def gmail_disconnect_endpoint(
     user_agent: Optional[str] = Header(None, alias="User-Agent"),
     session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
 ):
-    """Disconnects Gmail, revokes Google OAuth token if possible, and purges local credentials."""
+    """Disconnects Gmail, cancels/purges ingestion metadata, revokes Google OAuth token, and deletes local credentials."""
     ip_address = request.client.host if request.client else None
     try:
         return await disconnect_gmail_connection(
             user_ctx=session,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+# ==============================================================================
+# Resumable Historical Mailbox Metadata Ingestion Endpoints
+# ==============================================================================
+
+
+@router.get("/ingestion/status")
+async def gmail_ingestion_status_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Returns metadata-ingestion config, consent state, and latest job checkpoints (no raw metadata)."""
+    return gmail_ingestion_engine.get_ingestion_status(session)
+
+
+@router.post("/ingestion/consent")
+async def gmail_ingestion_consent_endpoint(
+    payload: IngestionConsentRequest,
+    request: Request,
+    user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Records or withdraws separate explicit mailbox metadata analysis consent."""
+    ip_address = request.client.host if request.client else None
+    try:
+        return gmail_ingestion_engine.record_or_withdraw_consent(
+            session,
+            accept=payload.accept,
+            withdraw=payload.withdraw,
+            delete_existing_data=payload.deleteExistingData,
+            full_mailbox_confirmed=payload.fullMailboxConfirmed,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/ingestion/start")
+async def gmail_ingestion_start_endpoint(
+    payload: IngestionStartRequest,
+    request: Request,
+    user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Creates or re-queues a resumable metadata-only ingestion job after verifying consent."""
+    ip_address = request.client.host if request.client else None
+    try:
+        return gmail_ingestion_engine.start_ingestion_job(
+            session,
+            full_mailbox_confirmed=payload.fullMailboxConfirmed,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/ingestion/step")
+async def gmail_ingestion_step_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Executes one bounded, lease-fenced metadata ingestion batch (<=10s, <=20 messages)."""
+    try:
+        return await gmail_ingestion_engine.run_bounded_ingestion_step(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/ingestion/pause")
+async def gmail_ingestion_pause_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Pauses the active ingestion job and fences active worker leases."""
+    try:
+        return gmail_ingestion_engine.pause_ingestion_job(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/ingestion/resume")
+async def gmail_ingestion_resume_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Resumes a paused/interrupted/rate-limited job after re-verifying consent and connection."""
+    try:
+        return gmail_ingestion_engine.resume_ingestion_job(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/ingestion/cancel")
+async def gmail_ingestion_cancel_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Cancels the active ingestion job and invalidates active worker leases."""
+    try:
+        return gmail_ingestion_engine.cancel_ingestion_job(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.delete("/ingestion/data")
+async def gmail_ingestion_delete_data_endpoint(
+    request: Request,
+    user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Deletes all imported metadata & checkpoints while preserving Gmail OAuth connection."""
+    ip_address = request.client.host if request.client else None
+    try:
+        return gmail_ingestion_engine.delete_imported_gmail_data(
+            session,
             ip_address=ip_address,
             user_agent=user_agent,
         )

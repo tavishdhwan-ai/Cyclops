@@ -908,6 +908,75 @@ async def _refresh_access_token_locked(
     return access_token, access_exp_ts, new_encrypted_refresh, refresh_issued_at
 
 
+async def get_valid_access_token_and_connection(
+    user_ctx: CyclopsSessionContext,
+    force_refresh: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Reuses the existing encrypted Gmail token service and per-user lock to obtain
+    a valid in-memory Google access token alongside the user's connection metadata.
+    Never exposes raw tokens or OAuth credentials to callers outside backend services.
+    """
+    cfg = _require_gmail_config()
+
+    async with _get_user_async_lock(user_ctx.user_id):
+        conn = database.get_gmail_connection(user_ctx.user_id)
+        if not conn:
+            raise GmailIntegrationError(
+                "not_connected",
+                "No Gmail account is connected to this Cyclops profile.",
+                http_status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if conn["reauthRequired"] or conn["status"] == "reauth_required":
+            raise GmailIntegrationError(
+                "reauth_required",
+                "Gmail authorisation has expired or been revoked. Please reconnect Gmail.",
+                http_status=status.HTTP_401_UNAUTHORIZED,
+                reauth_required=True,
+            )
+
+        if force_refresh:
+            _evict_cached_access_token(user_ctx.user_id)
+
+        cached = _get_cached_access_token(user_ctx.user_id)
+        if cached:
+            access_token, _exp_ts = cached
+            return access_token, conn
+
+        access_token, access_exp_ts, new_encrypted_refresh, new_refresh_issued_at = await _refresh_access_token_locked(
+            user_ctx, conn, cfg
+        )
+        refresh_est = (
+            new_refresh_issued_at + TESTING_REFRESH_TTL_ESTIMATE_SECONDS
+            if new_refresh_issued_at
+            else None
+        )
+        database.update_gmail_connection_verified(
+            user_id=user_ctx.user_id,
+            verified_at=conn.get("lastVerifiedAt") or time.time(),
+            access_token_expires_at=access_exp_ts,
+            encrypted_refresh_token=new_encrypted_refresh,
+            refresh_token_issued_at=new_refresh_issued_at,
+            refresh_token_expires_estimate_at=refresh_est,
+        )
+        return access_token, conn
+
+
+def invalidate_gmail_access_and_mark_reauth(
+    user_ctx: CyclopsSessionContext,
+    reason: str,
+    error_code: str,
+) -> None:
+    """Evicts cached access token and marks the Gmail connection as requiring reauthorisation."""
+    _evict_cached_access_token(user_ctx.user_id)
+    database.mark_gmail_connection_reauth_required(
+        user_ctx.user_id,
+        reason=reason,
+        error_code=error_code,
+    )
+
+
 async def verify_gmail_connection(
     user_ctx: CyclopsSessionContext,
     ip_address: Optional[str] = None,
@@ -1061,7 +1130,10 @@ async def disconnect_gmail_connection(
         elif cached:
             token_to_revoke = cached[0]
 
-        # Immediately remove local credentials and any outstanding OAuth transactions
+        # Immediately fence active ingestion workers, purge imported metadata,
+        # and remove local credentials + outstanding OAuth transactions
+        from app import gmail_ingestion_db
+        gmail_ingestion_db.delete_imported_data_and_fence_workers(user_ctx.user_id, include_consents=True)
         deleted_conn = database.delete_gmail_connection(user_ctx.user_id)
         database.delete_user_gmail_oauth_transactions(user_ctx.user_id)
 

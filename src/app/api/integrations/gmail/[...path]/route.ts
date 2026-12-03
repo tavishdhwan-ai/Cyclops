@@ -3,7 +3,21 @@ import type { NextRequest } from 'next/server';
 
 const BACKEND_URL =
   process.env.SENTINEL_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
-const ALLOWED_SUBPATHS = new Set(['status', 'start', 'verify', 'reconnect', 'disconnect']);
+const ALLOWED_SUBPATHS = new Set([
+  'status',
+  'start',
+  'verify',
+  'reconnect',
+  'disconnect',
+  'ingestion/status',
+  'ingestion/consent',
+  'ingestion/start',
+  'ingestion/step',
+  'ingestion/pause',
+  'ingestion/resume',
+  'ingestion/cancel',
+  'ingestion/data',
+]);
 
 function verifySameOriginCsrf(request: NextRequest): boolean {
   const csrfHeader = request.headers.get('x-cyclops-csrf');
