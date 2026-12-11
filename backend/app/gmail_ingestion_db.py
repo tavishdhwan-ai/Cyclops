@@ -1243,6 +1243,11 @@ def delete_imported_data_and_fence_workers(user_id: str, include_consents: bool 
                 if include_consents:
                     cur.execute("DELETE FROM public.gmail_ingestion_consents WHERE user_id = %s;", (uid,))
             conn.commit()
+        try:
+            from app import ptg_db
+            ptg_db.delete_graph_and_fence_workers(user_id, include_consents=include_consents)
+        except Exception:
+            pass
         return {"metadataDeleted": deleted_meta, "checkpointsDeleted": deleted_cp, "jobsDeleted": deleted_jobs}
 
     with database._db_lock:
@@ -1262,6 +1267,11 @@ def delete_imported_data_and_fence_workers(user_id: str, include_consents: bool 
             deleted_jobs = conn.execute("DELETE FROM gmail_ingestion_jobs WHERE user_id = ?", (user_id,)).rowcount
             if include_consents:
                 conn.execute("DELETE FROM gmail_ingestion_consents WHERE user_id = ?", (user_id,))
+    try:
+        from app import ptg_db
+        ptg_db.delete_graph_and_fence_workers(user_id, include_consents=include_consents)
+    except Exception:
+        pass
     return {"metadataDeleted": deleted_meta, "checkpointsDeleted": deleted_cp, "jobsDeleted": deleted_jobs}
 
 
@@ -1278,6 +1288,32 @@ def purge_expired_ingestion_data(now_ts: Optional[float] = None) -> Dict[str, in
         cutoff_dt = postgres_database._ts_to_dt(job_cutoff)
         with postgres_database.get_pg_connection() as conn:
             with conn.cursor() as cur:
+                # Fence non-terminal jobs whose checkpoints all expired before deleting them
+                cur.execute(
+                    """
+                    UPDATE public.gmail_ingestion_jobs j
+                    SET status = 'cancelled',
+                        lease_token = NULL,
+                        lease_expires_at = NULL,
+                        lease_epoch = j.lease_epoch + 1,
+                        cancelled_at = COALESCE(j.cancelled_at, %s),
+                        last_error_code = COALESCE(j.last_error_code, 'retention_checkpoints_expired'),
+                        updated_at = %s
+                    WHERE j.status IN (
+                        'not_started', 'queued', 'running', 'paused',
+                        'rate_limited', 'reauth_required', 'interrupted'
+                    )
+                      AND EXISTS (
+                          SELECT 1 FROM public.gmail_ingestion_checkpoints c
+                          WHERE c.job_id = j.id AND c.expires_at <= %s
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM public.gmail_ingestion_checkpoints c
+                          WHERE c.job_id = j.id AND c.expires_at > %s
+                      );
+                    """,
+                    (now_dt, now_dt, now_dt, now_dt),
+                )
                 cur.execute("DELETE FROM public.gmail_message_metadata WHERE expires_at <= %s;", (now_dt,))
                 meta_removed = cur.rowcount
                 cur.execute(
@@ -1297,10 +1333,41 @@ def purge_expired_ingestion_data(now_ts: Optional[float] = None) -> Dict[str, in
                 )
                 jobs_removed = cur.rowcount
             conn.commit()
+        try:
+            from app import mailbox_db, ptg_db
+            mailbox_db.purge_expired_universal_ingestion_data(now_ts=now)
+            ptg_db.purge_expired_ptg_data(now_ts=now)
+        except Exception:
+            pass
         return {"metadataDeleted": meta_removed, "checkpointsDeleted": cp_removed, "jobsDeleted": jobs_removed}
 
     with database._db_lock:
         with database.get_db_connection() as conn:
+            conn.execute(
+                """
+                UPDATE gmail_ingestion_jobs
+                SET status = 'cancelled',
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    lease_epoch = lease_epoch + 1,
+                    cancelled_at = COALESCE(cancelled_at, ?),
+                    last_error_code = COALESCE(last_error_code, 'retention_checkpoints_expired'),
+                    updated_at = ?
+                WHERE status IN (
+                    'not_started', 'queued', 'running', 'paused',
+                    'rate_limited', 'reauth_required', 'interrupted'
+                )
+                  AND EXISTS (
+                      SELECT 1 FROM gmail_ingestion_checkpoints c
+                      WHERE c.job_id = gmail_ingestion_jobs.id AND c.expires_at > 0 AND c.expires_at <= ?
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM gmail_ingestion_checkpoints c
+                      WHERE c.job_id = gmail_ingestion_jobs.id AND (c.expires_at <= 0 OR c.expires_at > ?)
+                  )
+                """,
+                (now, now, now, now),
+            )
             meta_removed = conn.execute("DELETE FROM gmail_message_metadata WHERE expires_at <= ?", (now,)).rowcount
             cp_removed = conn.execute(
                 "DELETE FROM gmail_ingestion_checkpoints WHERE expires_at > 0 AND expires_at <= ?",
@@ -1316,6 +1383,12 @@ def purge_expired_ingestion_data(now_ts: Optional[float] = None) -> Dict[str, in
                 """,
                 (job_cutoff,),
             ).rowcount
+    try:
+        from app import mailbox_db, ptg_db
+        mailbox_db.purge_expired_universal_ingestion_data(now_ts=now)
+        ptg_db.purge_expired_ptg_data(now_ts=now)
+    except Exception:
+        pass
     return {"metadataDeleted": meta_removed, "checkpointsDeleted": cp_removed, "jobsDeleted": jobs_removed}
 
 

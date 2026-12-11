@@ -82,7 +82,24 @@ export default function PrivacyPolicyPage() {
               <strong className="text-foreground">Explicit Two-Step Consent:</strong> Connecting Gmail requires explicit
               pre-OAuth privacy consent, and starting mailbox metadata ingestion requires a separate explicit metadata
               analysis consent. During the developer pilot, ingestion is capped at 100 messages unless you explicitly
-              confirm full-mailbox analysis.
+              confirm full-mailbox analysis. Building a Personal Trust Graph requires an additional explicit graph
+              construction consent.
+            </li>
+            <li>
+              <strong className="text-foreground">Multi-Provider Support &amp; Corporate Isolation:</strong> When
+              connecting non-Google providers (such as Microsoft Graph delegated <code>Mail.ReadBasic</code> or
+              read-only TLS IMAP <code>EXAMINE</code>), Cyclops enforces the same metadata-only boundary, 30-day active
+              retention target, and per-mailbox isolation. Corporate and educational accounts require explicit
+              organisation authorisation and are never merged with personal communication graphs.
+            </li>
+            <li>
+              <strong className="text-foreground">Personal Trust Graph Derived Intelligence:</strong> With your
+              explicit graph consent, Cyclops transforms imported metadata into private entity nodes (account, email
+              identities, domains, and verified organisations), relationships, and factual communication statistics
+              (counts, timestamps, thread counts, and header-observed SPF/DKIM/DMARC tallies). Derived graph labels and
+              provenance are encrypted with AES-256-GCM, keyed by tenant-specific HMAC identifiers, tied to the
+              source records&apos; 30-day maximum expiration deadline, never shared across users, and immediately deleted
+              when you withdraw consent, delete imported metadata, delete your graph, or disconnect Gmail.
             </li>
           </ul>
         </section>

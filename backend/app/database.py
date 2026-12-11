@@ -415,6 +415,400 @@ def init_db():
                 pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_gmail_ing_cp_expires_at ON gmail_ingestion_checkpoints(expires_at)")
 
+            # Phase 2 Personal Trust Graph tables (Migration 009 parity)
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS ptg_consents (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'google',
+                consent_version TEXT NOT NULL DEFAULT 'v1.0-ptg',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                granted_at REAL NOT NULL,
+                withdrawn_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(user_id, connection_id),
+                UNIQUE(id, user_id, connection_id, provider),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (connection_id, user_id, provider) REFERENCES mailbox_registry(connection_id, user_id, provider) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS ptg_generations (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                consent_id TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'google',
+                status TEXT NOT NULL DEFAULT 'building',
+                source_message_count INTEGER NOT NULL DEFAULT 0,
+                source_revision_hash TEXT,
+                node_count INTEGER NOT NULL DEFAULT 0,
+                edge_count INTEGER NOT NULL DEFAULT 0,
+                min_source_expires_at REAL,
+                max_source_expires_at REAL,
+                expires_at REAL,
+                built_at REAL,
+                invalidated_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (status IN ('building', 'ready', 'invalidated', 'deleted')),
+                UNIQUE(id, user_id, connection_id),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (connection_id, user_id, provider) REFERENCES mailbox_registry(connection_id, user_id, provider) ON DELETE CASCADE,
+                FOREIGN KEY (consent_id, user_id, connection_id, provider) REFERENCES ptg_consents(id, user_id, connection_id, provider) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptg_gen_user_conn_status ON ptg_generations(user_id, connection_id, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_ptg_gen_expires_at ON ptg_generations(expires_at);
+
+            CREATE TABLE IF NOT EXISTS ptg_jobs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                consent_id TEXT NOT NULL,
+                generation_id TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'google',
+                status TEXT NOT NULL DEFAULT 'queued',
+                last_cursor_ts REAL,
+                last_cursor_id TEXT,
+                processed_messages INTEGER NOT NULL DEFAULT 0,
+                total_source_messages INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                lease_token TEXT,
+                lease_expires_at REAL,
+                lease_epoch INTEGER NOT NULL DEFAULT 0,
+                last_error_code TEXT,
+                last_error_message TEXT,
+                started_at REAL,
+                completed_at REAL,
+                cancelled_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (status IN ('queued', 'running', 'paused', 'completed', 'failed', 'cancelled')),
+                FOREIGN KEY (consent_id, user_id, connection_id, provider) REFERENCES ptg_consents(id, user_id, connection_id, provider) ON DELETE CASCADE,
+                FOREIGN KEY (generation_id, user_id, connection_id) REFERENCES ptg_generations(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptg_jobs_user_conn ON ptg_jobs(user_id, connection_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS ptg_nodes (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                generation_id TEXT NOT NULL,
+                node_type TEXT NOT NULL,
+                entity_key_id TEXT NOT NULL,
+                encrypted_label TEXT NOT NULL,
+                domain_key_id TEXT,
+                registrable_domain_key_id TEXT,
+                resolution_method TEXT NOT NULL,
+                resolution_evidence TEXT NOT NULL,
+                uncertainty_level TEXT NOT NULL DEFAULT 'low',
+                is_public_provider INTEGER NOT NULL DEFAULT 0,
+                is_mailing_list INTEGER NOT NULL DEFAULT 0,
+                first_seen_at REAL,
+                last_seen_at REAL,
+                incoming_count INTEGER NOT NULL DEFAULT 0,
+                outgoing_count INTEGER NOT NULL DEFAULT 0,
+                unique_thread_count INTEGER NOT NULL DEFAULT 0,
+                active_days_count INTEGER NOT NULL DEFAULT 0,
+                spam_count INTEGER NOT NULL DEFAULT 0,
+                trash_count INTEGER NOT NULL DEFAULT 0,
+                spf_pass_count INTEGER NOT NULL DEFAULT 0,
+                spf_fail_count INTEGER NOT NULL DEFAULT 0,
+                spf_unknown_count INTEGER NOT NULL DEFAULT 0,
+                dkim_pass_count INTEGER NOT NULL DEFAULT 0,
+                dkim_fail_count INTEGER NOT NULL DEFAULT 0,
+                dkim_unknown_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_pass_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_fail_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_unknown_count INTEGER NOT NULL DEFAULT 0,
+                reply_to_mismatch_count INTEGER NOT NULL DEFAULT 0,
+                bidirectional INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (node_type IN ('ACCOUNT', 'EMAIL_IDENTITY', 'DOMAIN', 'ORGANISATION')),
+                CHECK (resolution_evidence IN ('observed', 'inferred', 'verified')),
+                CHECK (uncertainty_level IN ('low', 'medium', 'high')),
+                UNIQUE(generation_id, node_type, entity_key_id),
+                UNIQUE(id, user_id, connection_id, generation_id),
+                FOREIGN KEY (generation_id, user_id, connection_id) REFERENCES ptg_generations(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptg_nodes_gen_type ON ptg_nodes(generation_id, node_type, incoming_count, outgoing_count);
+            CREATE INDEX IF NOT EXISTS idx_ptg_nodes_user_expires ON ptg_nodes(user_id, expires_at);
+
+            CREATE TABLE IF NOT EXISTS ptg_edges (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                generation_id TEXT NOT NULL,
+                source_node_id TEXT NOT NULL,
+                target_node_id TEXT NOT NULL,
+                edge_type TEXT NOT NULL,
+                resolution_method TEXT NOT NULL,
+                resolution_evidence TEXT NOT NULL,
+                uncertainty_level TEXT NOT NULL DEFAULT 'low',
+                first_seen_at REAL,
+                last_seen_at REAL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                incoming_count INTEGER NOT NULL DEFAULT 0,
+                outgoing_count INTEGER NOT NULL DEFAULT 0,
+                unique_thread_count INTEGER NOT NULL DEFAULT 0,
+                active_days_count INTEGER NOT NULL DEFAULT 0,
+                spam_count INTEGER NOT NULL DEFAULT 0,
+                trash_count INTEGER NOT NULL DEFAULT 0,
+                spf_pass_count INTEGER NOT NULL DEFAULT 0,
+                spf_fail_count INTEGER NOT NULL DEFAULT 0,
+                spf_unknown_count INTEGER NOT NULL DEFAULT 0,
+                dkim_pass_count INTEGER NOT NULL DEFAULT 0,
+                dkim_fail_count INTEGER NOT NULL DEFAULT 0,
+                dkim_unknown_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_pass_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_fail_count INTEGER NOT NULL DEFAULT 0,
+                dmarc_unknown_count INTEGER NOT NULL DEFAULT 0,
+                reply_to_mismatch_count INTEGER NOT NULL DEFAULT 0,
+                bidirectional INTEGER NOT NULL DEFAULT 0,
+                provenance_encrypted TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (edge_type IN ('COMMUNICATED_WITH', 'SENT_TO', 'RECEIVED_FROM', 'BELONGS_TO_DOMAIN', 'DOMAIN_ASSOCIATED_WITH', 'OBSERVED_REPLY_TO', 'OBSERVED_ALIAS', 'VERIFIED_ALIAS_OF')),
+                CHECK (resolution_evidence IN ('observed', 'inferred', 'verified')),
+                UNIQUE(generation_id, source_node_id, target_node_id, edge_type),
+                FOREIGN KEY (generation_id, user_id, connection_id) REFERENCES ptg_generations(id, user_id, connection_id) ON DELETE CASCADE,
+                FOREIGN KEY (source_node_id, user_id, connection_id, generation_id) REFERENCES ptg_nodes(id, user_id, connection_id, generation_id) ON DELETE CASCADE,
+                FOREIGN KEY (target_node_id, user_id, connection_id, generation_id) REFERENCES ptg_nodes(id, user_id, connection_id, generation_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptg_edges_gen_msg ON ptg_edges(generation_id, message_count);
+            CREATE INDEX IF NOT EXISTS idx_ptg_edges_src_tgt ON ptg_edges(source_node_id, target_node_id);
+            CREATE INDEX IF NOT EXISTS idx_ptg_edges_user_expires ON ptg_edges(user_id, expires_at);
+
+            CREATE TABLE IF NOT EXISTS ptg_seen_markers (
+                generation_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                scope_type TEXT NOT NULL,
+                owner_key TEXT NOT NULL,
+                marker_type TEXT NOT NULL,
+                marker_hash TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                PRIMARY KEY (generation_id, scope_type, owner_key, marker_type, marker_hash),
+                CHECK (scope_type IN ('node', 'edge')),
+                CHECK (marker_type IN ('msg', 'thread', 'day')),
+                FOREIGN KEY (generation_id, user_id, connection_id) REFERENCES ptg_generations(id, user_id, connection_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptg_markers_expires ON ptg_seen_markers(expires_at);
+
+            -- Universal Mailbox Connector tables (Migration 008 parity)
+            CREATE TABLE IF NOT EXISTS mailbox_connections (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                auth_method TEXT NOT NULL,
+                account_scope TEXT NOT NULL DEFAULT 'personal',
+                email_address TEXT NOT NULL,
+                display_label TEXT,
+                org_authorized INTEGER NOT NULL DEFAULT 0,
+                tenant_id TEXT,
+                encrypted_credentials TEXT NOT NULL,
+                server_config_json TEXT NOT NULL DEFAULT '{}',
+                granted_scopes TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'connected',
+                reauth_required INTEGER NOT NULL DEFAULT 0,
+                reauth_reason TEXT,
+                last_verified_at REAL,
+                last_error_code TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (provider IN ('google', 'microsoft', 'imap')),
+                CHECK (
+                    (provider = 'google' AND protocol = 'gmail_api' AND auth_method = 'oauth2_pkce')
+                    OR (provider = 'microsoft' AND protocol = 'ms_graph' AND auth_method = 'oauth2_pkce')
+                    OR (provider = 'imap' AND protocol = 'imap' AND auth_method IN ('app_password', 'oauth2_pkce'))
+                ),
+                CHECK (account_scope IN ('personal', 'corporate', 'educational', 'self_hosted')),
+                CHECK (status IN ('connected', 'reauth_required', 'revoked', 'error')),
+                UNIQUE(user_id, email_address, provider),
+                UNIQUE(id, user_id),
+                UNIQUE(id, user_id, provider),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mb_conn_user_id ON mailbox_connections(user_id);
+
+            CREATE TABLE IF NOT EXISTS mailbox_registry (
+                connection_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                source_table TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                CHECK (provider IN ('google', 'microsoft', 'imap')),
+                CHECK (source_table IN ('gmail_connections', 'mailbox_connections')),
+                UNIQUE(connection_id, user_id),
+                UNIQUE(connection_id, user_id, provider),
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mb_reg_user_id ON mailbox_registry(user_id);
+
+            INSERT OR IGNORE INTO mailbox_registry (connection_id, user_id, provider, source_table, created_at)
+            SELECT id, user_id, 'google', 'gmail_connections', created_at FROM gmail_connections;
+
+            CREATE TRIGGER IF NOT EXISTS trg_sync_gmail_to_mailbox_registry_ins
+            AFTER INSERT ON gmail_connections
+            BEGIN
+                INSERT OR REPLACE INTO mailbox_registry (connection_id, user_id, provider, source_table, created_at)
+                VALUES (NEW.id, NEW.user_id, 'google', 'gmail_connections', NEW.created_at);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_sync_gmail_to_mailbox_registry_del
+            AFTER DELETE ON gmail_connections
+            BEGIN
+                DELETE FROM mailbox_registry WHERE connection_id = OLD.id;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_sync_universal_to_mailbox_registry_ins
+            AFTER INSERT ON mailbox_connections
+            BEGIN
+                INSERT OR REPLACE INTO mailbox_registry (connection_id, user_id, provider, source_table, created_at)
+                VALUES (NEW.id, NEW.user_id, NEW.provider, 'mailbox_connections', NEW.created_at);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_sync_universal_to_mailbox_registry_upd
+            AFTER UPDATE OF user_id, provider ON mailbox_connections
+            BEGIN
+                INSERT OR REPLACE INTO mailbox_registry (connection_id, user_id, provider, source_table, created_at)
+                VALUES (NEW.id, NEW.user_id, NEW.provider, 'mailbox_connections', NEW.created_at);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_sync_universal_to_mailbox_registry_del
+            AFTER DELETE ON mailbox_connections
+            BEGIN
+                DELETE FROM mailbox_registry WHERE connection_id = OLD.id;
+            END;
+
+            CREATE TABLE IF NOT EXISTS mailbox_oauth_transactions (
+                id TEXT PRIMARY KEY,
+                state_hash TEXT UNIQUE NOT NULL,
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                expected_email TEXT,
+                tenant_id TEXT,
+                code_verifier_encrypted TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                requested_scope TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'connect',
+                expires_at REAL NOT NULL,
+                consumed_at REAL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES user_profiles(user_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS mailbox_ingestion_consents (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                consent_version TEXT NOT NULL DEFAULT 'v1.0-universal',
+                approved_scope TEXT NOT NULL,
+                retention_days INTEGER NOT NULL DEFAULT 30,
+                org_authorized INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                granted_at REAL NOT NULL,
+                withdrawn_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (retention_days >= 1 AND retention_days <= 30),
+                UNIQUE(user_id, connection_id),
+                UNIQUE(id, user_id, connection_id, provider),
+                FOREIGN KEY (connection_id, user_id, provider) REFERENCES mailbox_connections(id, user_id, provider) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS mailbox_ingestion_jobs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                consent_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                cursor_state_json TEXT NOT NULL DEFAULT '{}',
+                processed_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                storage_bytes_used INTEGER NOT NULL DEFAULT 0,
+                lease_token TEXT,
+                lease_expires_at REAL,
+                lease_epoch INTEGER NOT NULL DEFAULT 0,
+                last_error_code TEXT,
+                last_error_message TEXT,
+                started_at REAL,
+                completed_at REAL,
+                cancelled_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (status IN ('queued', 'running', 'paused', 'rate_limited', 'reauth_required', 'completed', 'failed', 'cancelled')),
+                UNIQUE(id, user_id, connection_id, provider),
+                FOREIGN KEY (connection_id, user_id, provider) REFERENCES mailbox_connections(id, user_id, provider) ON DELETE CASCADE,
+                FOREIGN KEY (consent_id, user_id, connection_id, provider) REFERENCES mailbox_ingestion_consents(id, user_id, connection_id, provider) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS mailbox_message_metadata (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                provider_message_id TEXT NOT NULL,
+                provider_thread_id TEXT,
+                folder_key TEXT,
+                uidvalidity INTEGER,
+                imap_uid INTEGER,
+                internal_timestamp REAL NOT NULL,
+                direction TEXT NOT NULL DEFAULT 'unknown',
+                is_spam INTEGER NOT NULL DEFAULT 0,
+                is_trash INTEGER NOT NULL DEFAULT 0,
+                is_unread INTEGER NOT NULL DEFAULT 0,
+                spf_result TEXT NOT NULL DEFAULT 'unavailable',
+                dkim_result TEXT NOT NULL DEFAULT 'unavailable',
+                dmarc_result TEXT NOT NULL DEFAULT 'unavailable',
+                auth_trust_status TEXT NOT NULL DEFAULT 'unknown',
+                recipient_count INTEGER NOT NULL DEFAULT 0,
+                sender_key_id TEXT,
+                sender_domain_key_id TEXT,
+                encrypted_metadata TEXT NOT NULL,
+                payload_bytes INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                CHECK (direction IN ('inbound', 'outbound', 'self', 'mailing_list', 'unknown')),
+                CHECK (auth_trust_status IN ('header_observed', 'unverified', 'unavailable', 'unknown')),
+                UNIQUE(connection_id, provider_message_id),
+                FOREIGN KEY (connection_id, user_id, provider) REFERENCES mailbox_connections(id, user_id, provider) ON DELETE CASCADE,
+                FOREIGN KEY (job_id, user_id, connection_id, provider) REFERENCES mailbox_ingestion_jobs(id, user_id, connection_id, provider) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mb_meta_conn_ts ON mailbox_message_metadata(user_id, connection_id, internal_timestamp, id);
+            CREATE INDEX IF NOT EXISTS idx_mb_meta_expires ON mailbox_message_metadata(expires_at);
+            """)
+            for alter_stmt in (
+                "ALTER TABLE ptg_generations ADD COLUMN provider TEXT NOT NULL DEFAULT 'google'",
+                "ALTER TABLE ptg_generations ADD COLUMN source_revision_hash TEXT",
+                "ALTER TABLE ptg_generations ADD COLUMN consent_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE ptg_consents ADD COLUMN provider TEXT NOT NULL DEFAULT 'google'",
+                "ALTER TABLE ptg_jobs ADD COLUMN provider TEXT NOT NULL DEFAULT 'google'",
+            ):
+                try:
+                    conn.execute(alter_stmt)
+                except Exception:
+                    pass
+
 
 # Initialize database tables immediately on import
 init_db()

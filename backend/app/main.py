@@ -1044,8 +1044,10 @@ async def push_login_complete_endpoint(
 # ==============================================================================
 
 from app.gmail_routes import router as gmail_integration_router
+from app.mailbox_routes import router as mailbox_integration_router
 
 app.include_router(gmail_integration_router)
+app.include_router(mailbox_integration_router)
 
 
 

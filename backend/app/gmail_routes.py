@@ -19,6 +19,7 @@ from app.gmail_service import (
     disconnect_gmail_connection,
 )
 from app import gmail_ingestion_engine
+from app import ptg_engine
 
 def _set_no_store_headers(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
@@ -52,6 +53,11 @@ class IngestionConsentRequest(BaseModel):
 
 class IngestionStartRequest(BaseModel):
     fullMailboxConfirmed: bool = False
+
+
+class PtgConsentRequest(BaseModel):
+    accept: bool = False
+    withdraw: bool = False
 
 
 def _error_response(exc: GmailIntegrationError) -> JSONResponse:
@@ -298,5 +304,129 @@ async def gmail_ingestion_delete_data_endpoint(
             ip_address=ip_address,
             user_agent=user_agent,
         )
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.get("/trust-graph/status")
+async def ptg_status_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Returns Personal Trust Graph feature flag, consent, generation, and job status."""
+    try:
+        return ptg_engine.get_ptg_status(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/consent")
+async def ptg_consent_endpoint(
+    body: PtgConsentRequest,
+    request: Request,
+    user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Grants or withdraws explicit Personal Trust Graph construction consent."""
+    ip_address = request.client.host if request.client else None
+    try:
+        return ptg_engine.record_or_withdraw_ptg_consent(
+            session,
+            accept=body.accept,
+            withdraw=body.withdraw,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/start")
+async def ptg_start_endpoint(
+    request: Request,
+    user_agent: Optional[str] = Header(None, alias="User-Agent"),
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Starts a new generation-versioned Personal Trust Graph build job."""
+    ip_address = request.client.host if request.client else None
+    try:
+        return ptg_engine.start_ptg_build(session, ip_address=ip_address, user_agent=user_agent)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/step")
+async def ptg_step_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Executes one bounded, resumable Personal Trust Graph construction step."""
+    try:
+        return await ptg_engine.run_bounded_ptg_step(session)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/pause")
+async def ptg_pause_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    try:
+        return ptg_engine.control_ptg_job(session, action="pause")
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/resume")
+async def ptg_resume_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    try:
+        return ptg_engine.control_ptg_job(session, action="resume")
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.post("/trust-graph/cancel")
+async def ptg_cancel_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    try:
+        return ptg_engine.control_ptg_job(session, action="cancel")
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.get("/trust-graph/graph")
+async def ptg_graph_view_endpoint(
+    search: Optional[str] = None,
+    nodeType: Optional[str] = None,
+    limit: int = 40,
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Returns bounded nodes and edges for the active ready graph generation."""
+    try:
+        return ptg_engine.get_ptg_graph_view(session, search=search, node_type=nodeType, limit=limit)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.get("/trust-graph/node/{node_id}")
+async def ptg_node_detail_endpoint(
+    node_id: str,
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Returns decrypted node details, statistics, and connected neighbours."""
+    try:
+        return ptg_engine.get_ptg_node_detail(session, node_id)
+    except GmailIntegrationError as exc:
+        return _error_response(exc)
+
+
+@router.delete("/trust-graph/data")
+async def ptg_delete_data_endpoint(
+    session: CyclopsSessionContext = Depends(get_verified_cyclops_session),
+):
+    """Fences active workers and deletes all Personal Trust Graph nodes, edges, and generations."""
+    try:
+        return ptg_engine.delete_ptg_data(session)
     except GmailIntegrationError as exc:
         return _error_response(exc)

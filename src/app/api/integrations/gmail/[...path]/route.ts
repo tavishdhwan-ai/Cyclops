@@ -17,6 +17,15 @@ const ALLOWED_SUBPATHS = new Set([
   'ingestion/resume',
   'ingestion/cancel',
   'ingestion/data',
+  'trust-graph/status',
+  'trust-graph/consent',
+  'trust-graph/start',
+  'trust-graph/step',
+  'trust-graph/pause',
+  'trust-graph/resume',
+  'trust-graph/cancel',
+  'trust-graph/graph',
+  'trust-graph/data',
 ]);
 
 function verifySameOriginCsrf(request: NextRequest): boolean {
@@ -54,7 +63,10 @@ function verifySameOriginCsrf(request: NextRequest): boolean {
 async function forwardGmailRequest(request: NextRequest, pathParts: string[]) {
   const path = pathParts.join('/').replace(/^\/+|\/+$/g, '');
 
-  if (path && !ALLOWED_SUBPATHS.has(path)) {
+  const isAllowedNodeDetail =
+    request.method === 'GET' && /^trust-graph\/node\/[a-zA-Z0-9-]+$/.test(path);
+
+  if (path && !ALLOWED_SUBPATHS.has(path) && !isAllowedNodeDetail) {
     return NextResponse.json({ error: 'Not Found', detail: 'Unknown Gmail integration endpoint.' }, { status: 404 });
   }
 
@@ -96,6 +108,7 @@ async function forwardGmailRequest(request: NextRequest, pathParts: string[]) {
 
   const targetPath = path ? `/api/integrations/gmail/${path}` : '/api/integrations/gmail';
   const targetUrl = new URL(targetPath, BACKEND_URL);
+  targetUrl.search = request.nextUrl.search;
 
   const headers = new Headers();
   headers.set('Authorization', authHeader);

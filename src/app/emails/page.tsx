@@ -5,6 +5,7 @@ import { useDemoContext } from '../../context/DemoContext';
 import { EmailViewer } from '../../components/email-security/EmailViewer';
 import { SentinelAnalysisPanel, mockFindings } from '../../components/email-security/SentinelAnalysisPanel';
 import { DetailedReportModal } from '../../components/email-security/DetailedReportModal';
+import { PersonalTrustGraphPanel } from '../../components/email-security/PersonalTrustGraphPanel';
 import { ScanResultSummary } from '../../components/ui/ScanResultSummary';
 import { SecurityFindingsList } from '../../components/ui/SecurityFindingsList';
 import { extractEmailFindings } from '../../utils/findingTransformers';
@@ -22,6 +23,7 @@ export default function EmailSecurityPage() {
   const [scanProgress, setScanProgress] = useState(0);
   const [scanStep, setScanStep] = useState('Initializing Cyclops scanner...');
   const [isReportOpen, setIsReportOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'scanner' | 'trust-graph'>('scanner');
 
   const resultsRef = useRef<HTMLDivElement>(null);
   const findingsRef = useRef<HTMLDivElement>(null);
@@ -123,6 +125,36 @@ export default function EmailSecurityPage() {
         </div>
       </div>
 
+      {/* Section Tabs: Email Scanner vs Personal Trust Graph */}
+      <div className="flex items-center gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveTab('scanner')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+            activeTab === 'scanner'
+              ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+          }`}
+        >
+          Email Scanner
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('trust-graph')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+            activeTab === 'trust-graph'
+              ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+          }`}
+        >
+          Personal Trust Graph
+        </button>
+      </div>
+
+      {activeTab === 'trust-graph' ? (
+        <PersonalTrustGraphPanel />
+      ) : (
+        <>
       {/* Safety Notice Strip */}
       <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/40 px-4 py-2.5 flex flex-wrap items-center justify-between text-xs gap-2">
         <div className="flex items-center gap-2 text-zinc-800 dark:text-zinc-300">
@@ -187,6 +219,8 @@ export default function EmailSecurityPage() {
         onClose={() => setIsReportOpen(false)}
         reviewStatus={emailReviewStatus}
       />
+        </>
+      )}
     </div>
   );
 }

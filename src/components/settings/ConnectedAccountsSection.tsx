@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
+import { UniversalMailboxConnectCard } from './UniversalMailboxConnectCard';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -515,6 +516,8 @@ export const ConnectedAccountsSection: React.FC<ConnectedAccountsSectionProps> =
             </div>
           </div>
         )}
+
+        {user && <UniversalMailboxConnectCard onGmailChanged={fetchStatus} />}
 
         {/* Unauthenticated Gate Notice */}
         {!user ? (

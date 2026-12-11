@@ -107,4 +107,28 @@ assert(mailboxPanel.includes('Delete Imported Data'), 'Must provide Delete Impor
 assert(mailboxPanel.includes('Withdraw Consent'), 'Must support consent withdrawal');
 console.log('✓ MailboxIntelligencePanel UI & ingestion proxy checks passed');
 
+// Test 6: Verify Personal Trust Graph UI, Emails tab integration & proxy allowlist
+console.log('Test 6: Verify PersonalTrustGraphPanel UI & trust-graph proxy allowlist');
+for (const sub of ['trust-graph/status', 'trust-graph/consent', 'trust-graph/start', 'trust-graph/step', 'trust-graph/pause', 'trust-graph/resume', 'trust-graph/graph', 'trust-graph/data']) {
+  assert(proxyCode2.includes(sub), `Proxy route must allowlist ${sub}`);
+}
+const emailsPage = readRepoFile('src/app/emails/page.tsx');
+assert(emailsPage.includes('<PersonalTrustGraphPanel'), 'Emails page must integrate PersonalTrustGraphPanel');
+const ptgPanel = readRepoFile('src/components/email-security/PersonalTrustGraphPanel.tsx');
+assert(ptgPanel.includes('Build Personal Trust Graph'), 'Must provide Build Personal Trust Graph control');
+assert(ptgPanel.includes('Delete Personal Trust Graph'), 'Must provide Delete Personal Trust Graph control');
+assert(ptgPanel.includes('Personal Trust Graph Processing Disclosure'), 'Must display graph-specific consent disclosure');
+console.log('✓ PersonalTrustGraphPanel UI & proxy checks passed');
+
+// Test 7: Verify Universal Mailbox Connector UI & proxy routes
+console.log('Test 7: Verify UniversalMailboxConnectCard UI & universal mailbox proxy');
+const mbCard = readRepoFile('src/components/settings/UniversalMailboxConnectCard.tsx');
+assert(mbCard.includes('Connect Email Account'), 'Must provide Connect Email Account workflow');
+assert(mbCard.includes('/api/integrations/mailboxes/discover'), 'Must call universal provider discovery');
+assert(mbCard.includes('Use Manual TLS IMAP Fallback'), 'Must support manual TLS IMAP fallback');
+assert(sectionCode.includes('<UniversalMailboxConnectCard'), 'ConnectedAccountsSection must integrate UniversalMailboxConnectCard');
+const mbProxy = readRepoFile('src/app/api/integrations/mailboxes/[...path]/route.ts');
+assert(mbProxy.includes('discover') && mbProxy.includes('connect'), 'Universal proxy must allowlist discover and connect');
+console.log('✓ UniversalMailboxConnectCard UI & proxy checks passed');
+
 console.log('--- All Gmail Integration Frontend Tests Passed Successfully! ---');
